@@ -67,6 +67,7 @@ from generate_code_logic import (
     HACKNEY_ARK,
     BASINGSTOKE,
 )
+from config_files import config_path, config_write_path
 from NavApi import create_sales_order, parse_pre_app_date, find_existing_order
 from sharepoint_production import (create_production_order, quantity_and_extremity,
                                    nav_patient_number, missing_settings_files)
@@ -912,7 +913,7 @@ class PdfButtonHandler:
 
     def read_azure_credential_file(self, filename, credential_name):
         """Reads and decodes the Azure credential from a file."""
-        file_path = os.path.join(os.getcwd(), filename)
+        file_path = config_path(filename)
         if os.path.exists(file_path):
             try:
                 with open(file_path, 'rb') as f:
@@ -937,7 +938,7 @@ class PdfButtonHandler:
 
     def write_azure_credential_file(self, filename, credential):
         """Encodes and writes the Azure credential to a file."""
-        file_path = os.path.join(os.getcwd(), filename)
+        file_path = config_write_path(filename)
         # Encode the credential as bytes, then convert it to Base64 for binary storage
         encoded_data = base64.b64encode(credential.encode('utf-8'))
         with open(file_path, 'wb') as f:
@@ -3232,7 +3233,7 @@ theme_list = list(THEME_CHOICES)
 
 # Function to load the saved theme setting
 def load_theme_setting():
-    settings_file = os.path.join(os.getcwd(), 'settings.txt')
+    settings_file = config_path('settings.txt')
     if os.path.exists(settings_file):
         try:
             with open(settings_file, 'r') as f:
@@ -3250,7 +3251,7 @@ def load_theme_setting():
 
 # Function to save the selected theme setting
 def save_theme_setting(theme):
-    settings_file = os.path.join(os.getcwd(), 'settings.txt')
+    settings_file = config_write_path('settings.txt')
     with open(settings_file, 'w') as f:
         f.write(theme)
 
@@ -3259,7 +3260,7 @@ selected_theme = load_theme_setting()
 
 # Function to write the API key in binary (encoded using Base64)
 def write_api_key(api_key):
-    api_key_file = os.path.join(os.getcwd(), 'api_key.txt')
+    api_key_file = config_write_path('api_key.txt')
     # Encode the API key as bytes, then convert it to Base64 for binary storage
     encoded_key = base64.b64encode(api_key.encode('utf-8'))
     with open(api_key_file, 'wb') as f:
@@ -3268,7 +3269,7 @@ def write_api_key(api_key):
 
 # Function to read and decode the API key from binary (Base64-decoded back to a string)
 def read_api_key():
-    api_key_file = os.path.join(os.getcwd(), 'api_key.txt')
+    api_key_file = config_path('api_key.txt')
     if os.path.exists(api_key_file):
         try:
             with open(api_key_file, 'rb') as f:

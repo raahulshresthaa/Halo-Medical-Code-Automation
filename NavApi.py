@@ -7,6 +7,7 @@ import re
 import datetime
 import os
 import base64
+from config_files import config_path, config_write_path
 import tkinter as tk
 from tkinter import simpledialog, messagebox
 import sys
@@ -31,7 +32,7 @@ def parse_code_string(code_str):
     return code_str, 1
 
 def read_nav_config_file(filename, config_name):
-    file_path = os.path.join(os.getcwd(), filename)
+    file_path = config_path(filename)
     if os.path.exists(file_path):
         try:
             with open(file_path, 'rb') as f:
@@ -52,7 +53,7 @@ def read_nav_config_file(filename, config_name):
         return value.strip()
 
 def write_nav_config_file(filename, value):
-    file_path = os.path.join(os.getcwd(), filename)
+    file_path = config_write_path(filename)
     encoded_data = base64.b64encode(value.encode('utf-8'))
     with open(file_path, 'wb') as f:
         f.write(encoded_data)

@@ -2,7 +2,7 @@
 """Creates a Production Order item on the SharePoint list when an Insole order goes to NAV.
 
 Uses the Microsoft Graph API with an Azure app registration (client credentials). Settings are
-kept in base64 .txt files next to the app, the same way NavApi.py keeps the NAV login, and are
+kept in base64 .txt files in the app's config folder (see config_files.py), the same way NavApi.py keeps the NAV login, and are
 git-ignored:
 
     sp_tenant_id.txt      Azure tenant (directory) ID
@@ -31,6 +31,8 @@ import sqlite3
 import sys
 
 import requests
+
+from config_files import config_path
 
 # Our name for each value -> the SharePoint internal column name.
 COLUMNS = {
@@ -132,7 +134,7 @@ def destination_for(orthosis_type):
 
 
 def _read(filename):
-    path = os.path.join(os.getcwd(), filename)
+    path = config_path(filename)
     if not os.path.exists(path):
         return None
     try:
