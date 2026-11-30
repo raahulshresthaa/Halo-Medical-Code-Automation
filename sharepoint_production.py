@@ -153,6 +153,17 @@ def _settings(destination='halo'):
     return values, missing
 
 
+def missing_settings_files():
+    """The sp_*.txt files the lists in use need that are missing or empty, for the start-up
+    warning. Florence Paediatrics isn't checked: no orders go there yet."""
+    missing = []
+    for destination in ('halo', 'ald'):
+        for name in _settings(destination)[1]:
+            if name not in missing:
+                missing.append(name)
+    return missing
+
+
 def _token(s):
     r = requests.post(
         f"https://login.microsoftonline.com/{s['sp_tenant_id']}/oauth2/v2.0/token",

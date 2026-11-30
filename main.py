@@ -69,7 +69,7 @@ from generate_code_logic import (
 )
 from NavApi import create_sales_order, parse_pre_app_date, find_existing_order
 from sharepoint_production import (create_production_order, quantity_and_extremity,
-                                   nav_patient_number)
+                                   nav_patient_number, missing_settings_files)
 import concurrent.futures
 import requests.exceptions
 import urllib.parse
@@ -4513,6 +4513,22 @@ root.after(20000, check_auto_close)
 # Match the title bar to the saved theme once the window exists on screen - before that there
 # is no window frame for Windows to recolour.
 root.after(50, apply_title_bar_theme)
+
+
+def warn_missing_sharepoint_files():
+    """Say at start-up if any SharePoint settings files are missing. Otherwise it only shows after
+    an insole order reaches NAV. A warning, not a prompt like the NAV files: the app still works
+    without SharePoint, so nobody is stopped from using it."""
+    missing = missing_settings_files()
+    if missing:
+        messagebox.showwarning(
+            "SharePoint settings missing",
+            "These files are missing, so insole orders will not be added to the SharePoint "
+            "production lists. NAV uploads still work.\n\n" + "\n".join(missing) +
+            "\n\nPut them in the app folder and restart the app.")
+
+
+root.after(500, warn_missing_sharepoint_files)
 
 
 def set_minimum_window_width():
