@@ -6,12 +6,12 @@ This section outlines which versions of our project are currently being supporte
 
 | Version | Supported          |
 | ------- | ------------------ |
-|  1.x.x  | :white_check_mark: |
+|  8.x.x  | :white_check_mark: |
 
 ## API Keys
 
 To protect sensitive data, **do not** upload API keys to GitHub or include them directly in your source code. Follow these guidelines for securing API keys:
-- **`.gitignore` Configuration**: Ensure that files containing API keys (e.g., `.env` files) are added to `.gitignore` to prevent them from being committed to the repository.
+- **`.gitignore` Configuration**: Ensure that files containing API keys (e.g., `.env` files) are added to `.gitignore` to prevent them from being committed to the repository. The app's keys and logins (NAV, Azure, OpenAI, SharePoint) are kept in the `config` folder, which is already git-ignored - keep them there.
 - **Accidental Exposure**: If you accidentally upload an API key, take these steps immediately:
   - **Remove the Key**: Delete the exposed key from your repository history using tools like `git filter-repo` or `BFG Repo-Cleaner`.
   - **Revoke and Regenerate**: Revoke the compromised key in the API provider's dashboard and generate a new one.

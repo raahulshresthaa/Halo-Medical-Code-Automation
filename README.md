@@ -27,9 +27,12 @@ The application now uses a **hybrid AI and manual coding approach**, where manua
   - **Modular Forms**
 - **Tariff Code Support**: Provides tariff codes for selected clinics to further streamline coding workflows.
 - **Fast Processing Time**: The entire extraction and price coding process takes about **5 seconds**, allowing the department to handle a high volume of forms efficiently.
+- **NAV Upload**: Creates the sales order in NAV, with a requested delivery date of 10 working days from the form's creation date (20 for footwear). Weekends, England bank holidays, 24 December to 1 January and any dates in the Holiday tab are skipped. If the form's pre-app date is too soon, the order is flagged so a query can be raised with the clinic.
+- **SharePoint Production Orders**: Insole orders are also added to the SharePoint production list.
 - **Results Logging**: Every API call, including the extracted data and the resulting price codes, is recorded in a **results log**. A new log file is generated each day, making it easier to organise and review past results, monitor accuracy, and track any discrepancies.
 
 ## Prerequisites
 - **Python 3.12** installed on your system (this is not required for users who use the standalone executable version of the application).
 - **Access to the Azure Document Intelligence API**: Required to enable the custom document reader functionality.
-- **API key for OpenAI's fine-tuned model**: Necessary for secure communication with the OpenAI model to perform price coding.
+- **API key for OpenAI's fine-tuned model**: Necessary for secure communication with the OpenAI model to perform price coding. Needs the `openai` Python library version 1.0 or later.
+- **Settings files**: The NAV, Azure, OpenAI and SharePoint settings go in a `config` folder next to the app. This folder is git-ignored and must never be committed.
