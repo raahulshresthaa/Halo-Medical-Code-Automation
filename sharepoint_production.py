@@ -32,6 +32,7 @@ import sys
 
 import requests
 
+from bank_holidays import bank_holiday_ranges
 from config_files import config_path
 
 # Our name for each value -> the SharePoint internal column name.
@@ -334,15 +335,16 @@ def _holidays_db_path():
 
 
 def holiday_ranges():
-    """The (start, end) holiday blackout ranges the app keeps in holidays.db, as dates.
+    """The (start, end) holiday blackout ranges, as dates: England bank holidays (bank_holidays.py)
+    plus the ranges the app keeps in holidays.db.
 
-    Same table the Holidays tab edits. Returns [] if the file or table isn't there, so a missing
-    holiday list never stops a production order being created.
+    Same table the Holidays tab edits. Just the bank holidays if the file or table isn't there,
+    so a missing holiday list never stops a production order being created.
     """
     path = _holidays_db_path()
+    ranges = bank_holiday_ranges()
     if not os.path.exists(path):
-        return []
-    ranges = []
+        return ranges
     try:
         conn = sqlite3.connect(path)
         try:
@@ -355,7 +357,7 @@ def holiday_ranges():
         finally:
             conn.close()
     except sqlite3.Error:
-        return []
+        return bank_holiday_ranges()
     return ranges
 
 

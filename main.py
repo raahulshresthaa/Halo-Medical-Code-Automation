@@ -68,6 +68,7 @@ from generate_code_logic import (
     BASINGSTOKE,
 )
 from config_files import config_path, config_write_path
+from bank_holidays import bank_holiday_ranges
 from NavApi import create_sales_order, parse_pre_app_date, find_existing_order
 from sharepoint_production import (create_production_order, quantity_and_extremity,
                                    nav_patient_number, missing_settings_files)
@@ -571,9 +572,10 @@ def format_date_display(iso_or_date):
         return str(iso_or_date)
 
 def get_holiday_ranges():
-    """Return list of (start_date, end_date) as datetime.date from holidays.db."""
+    """Return list of (start_date, end_date) as datetime.date: England bank holidays (worked out
+    by bank_holidays.py) plus the ranges in holidays.db (the Holiday tab)."""
     ensure_holidays_table()
-    ranges = []
+    ranges = bank_holiday_ranges()
     conn = sqlite3.connect(holidays_db_path)
     cursor = conn.cursor()
     cursor.execute("SELECT start_date, end_date FROM holidays")
@@ -596,42 +598,45 @@ def is_holiday_date(d, holiday_ranges=None):
             return True
     return False
 
-def roll_forward_past_holidays(d, holiday_ranges=None):
-    """Move date forward day-by-day until it is not inside a holiday range."""
+def is_working_day(d, holiday_ranges):
+    """Monday to Friday, and not in a holiday range."""
+    return d.weekday() < 5 and not is_holiday_date(d, holiday_ranges)
+
+def add_working_days(start, days, holiday_ranges=None):
+    """The date `days` working days after `start`, skipping weekends and holidays.
+
+    A start on a weekend or holiday counts as the next working day, so a form made on
+    Saturday or Sunday gets the same date as one made on the Monday. Monday + 10 working
+    days is the Monday two weeks later. The answer is always a working day.
+    """
     if holiday_ranges is None:
         holiday_ranges = get_holiday_ranges()
-    if not holiday_ranges:
-        return d
-    # Safety cap so a bad open-ended range cannot loop forever
+    d = start
+    # Safety cap so a bad open-ended holiday range cannot loop forever
     for _ in range(3660):
-        if not is_holiday_date(d, holiday_ranges):
-            return d
+        if is_working_day(d, holiday_ranges):
+            break
         d += datetime.timedelta(days=1)
+    counted = 0
+    for _ in range(3660):
+        if counted >= days:
+            break
+        d += datetime.timedelta(days=1)
+        if is_working_day(d, holiday_ranges):
+            counted += 1
     return d
 
-def log_holiday_adjustments(log_file_path, default_before, default_after, pre_app_before, pre_app_after):
-    """Log only when a holiday actually moved a delivery candidate date."""
-    lines = []
-    if default_after != default_before:
-        lines.append(
-            f"Holiday adjustment (default): "
-            f"{format_date_display(default_before)} → {format_date_display(default_after)}"
-        )
-    if pre_app_before is not None and pre_app_after is not None and pre_app_after != pre_app_before:
-        lines.append(
-            f"Holiday adjustment (pre-app): "
-            f"{format_date_display(pre_app_before)} → {format_date_display(pre_app_after)}"
-        )
-    if not lines:
-        return
-    text = "\n".join(lines)
+def log_delivery_date(log_file_path, creation_dt, working_days, delivery_dt):
+    """Log how the delivery date was worked out."""
+    text = (f"Delivery date: {format_date_display(delivery_dt)} "
+            f"({working_days} working days from creation date {format_date_display(creation_dt)})")
     print(text)
     if log_file_path:
         try:
             with open(log_file_path, 'a', encoding='utf-8') as f:
                 f.write(text + "\n")
         except Exception as e:
-            print(f"Warning: could not write holiday adjustment to log: {e}")
+            print(f"Warning: could not write delivery date to log: {e}")
 
 def match_form_confirmation(form_confirmation, form_to_model):
     """Match the extracted 'form confirmation' text to a reader model ID.
@@ -986,24 +991,22 @@ class PdfButtonHandler:
             return f"Error: {str(e)}", ai_input
         
     def get_required_by_days(self, customer_no, model_id):
-        """Retrieve the appropriate required_by_days from the release_times database based on Sell_to_Customer_No and model_id.
+        """The lead time in WORKING days for this clinic and form type, from the release_times
+        database: 10 (two weeks) for insoles, AFOs, KAFOs and A&R, 20 (four weeks) for footwear.
 
-        One day is taken off whatever the lead time works out to, so the standard
-        14/28 day turnarounds are requested for delivery on day 13/27. The subtraction
-        is applied AFTER the database lookup on purpose: every clinic in
-        release_times currently stores the same 14/28 figures as the defaults below,
-        so changing only the defaults would have had no effect on any real order.
+        Dec 2026: changed from calendar days minus 1 (13/27) to true working days. The day
+        taken off for shipping is no longer needed - shipping already allows for it.
         """
         try:
             if model_id == MODEL_IDS['Insoles']:
                 column = 'Insoles_required_by'
-                default_days = 14
+                default_days = 10
             elif model_id in (MODEL_IDS['Bespoke'], MODEL_IDS['Modular']):
                 column = 'footware_required_by'
-                default_days = 28
+                default_days = 20
             else:  # AFOs, A&R, Kafo
                 column = 'Adaptions_required_by'
-                default_days = 14
+                default_days = 10
 
             conn = sqlite3.connect(release_times_db_path)
             cursor = conn.cursor()
@@ -1013,9 +1016,8 @@ class PdfButtonHandler:
             days = int(result[0]) if result else default_days
         except Exception as e:
             print(f"Error retrieving required_by_days: {e}")
-            days = 14  # Default to 14 days on error
-        # Never let the subtraction drive the lead time to zero or negative.
-        return max(days - 1, 1)
+            days = 10  # Default to two weeks on error
+        return max(days, 1)
 
     def check_already_in_nav(self, content, AutoDocRef, clinic):
         """Before the AI step: if this order is already in NAV, stop here.
@@ -1184,32 +1186,25 @@ class PdfButtonHandler:
                 add_missing_contact('clinician', clinician)
                 self.root.after(0, update_missing_contacts_count)
                 return False, None, [], log_file_path, False  # Early return on failure
-            # Calculate both possible delivery dates; roll past user-configured holidays
+            # Delivery date: the lead time in working days from the form's creation date,
+            # skipping weekends and the holiday list. The pre-app date does not change it.
             creation_dt = datetime.datetime.strptime(creation_date, '%Y-%m-%d').date()
             required_by_days = self.get_required_by_days(customer_no, model_id)
-            holiday_ranges = get_holiday_ranges()
-            default_before = creation_dt + datetime.timedelta(days=required_by_days)
-            default_dt = roll_forward_past_holidays(default_before, holiday_ranges)
-            pre_app_before = None
-            pre_app_dt = None
-            if pre_app_date:
-                pre_app_before = datetime.datetime.strptime(pre_app_date, '%Y-%m-%d').date() - datetime.timedelta(days=3)
-                pre_app_dt = roll_forward_past_holidays(pre_app_before, holiday_ranges)
-            if pre_app_dt and pre_app_dt < default_dt:
-                delivery_dt = pre_app_dt
-            else:
-                delivery_dt = default_dt
+            delivery_dt = add_working_days(creation_dt, required_by_days, get_holiday_ranges())
             request_delivery_date = delivery_dt.strftime('%Y-%m-%d')
             global last_requested_delivery_date
             last_requested_delivery_date = request_delivery_date
             self.root.after(0, set_delivery_date_display, request_delivery_date)
-            log_holiday_adjustments(
-                log_file_path,
-                default_before,
-                default_dt,
-                pre_app_before,
-                pre_app_dt,
-            )
+            log_delivery_date(log_file_path, creation_dt, required_by_days, delivery_dt)
+            # A pre-app date before the delivery date means the clinic's appointment is too
+            # soon for us to make the order in time. The order still goes on NAV with the
+            # normal date, but someone has to raise a query so the clinic can move it.
+            if pre_app_date and datetime.date.fromisoformat(pre_app_date) < delivery_dt:
+                self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
+                                f"Raise a query with clinic - pre-app date is too soon. The "
+                                f"appointment is {format_date_display(pre_app_date)}, but the "
+                                f"order needs until {format_date_display(delivery_dt)}.",
+                                "Raise a query with clinic - pre-app date is too soon")
             # Last chance to cancel: once the NAV upload starts the popup X is locked out
             if self.cancelled_by_user():
                 return False, None, [], log_file_path, False
@@ -1226,10 +1221,10 @@ class PdfButtonHandler:
             # created just now, and a failure here never undoes or hides the NAV upload.
             # The list uses the short clinic name from the form ("Kingston"), not NAV's full
             # customer name ("Kingston Hospital NHS Foundation Trust - DELIV SBS"), and the
-            # pre-app date as its delivery date when the form has one. NAV keeps its own
-            # Requested Delivery Date (the earlier of lead time and pre-app - 3 days).
+            # same delivery date as NAV (the lead time in working days). Dec 2026: it used
+            # to use the pre-app date when the form had one - not any more.
             sp_clinic = (clinic or '').strip()
-            sp_delivery_date = pre_app_date or request_delivery_date
+            sp_delivery_date = request_delivery_date
             if (success and sales_order_no and not already_exists and model_id == MODEL_IDS['Insoles']
                     and manufacturing_enabled):
                 sp_quantity, sp_extremity = quantity_and_extremity(content)
@@ -1766,7 +1761,14 @@ class PdfButtonHandler:
             if pre_app_date_str:
                 pre_app_date = parse_pre_app_date(pre_app_date_str)
                 if pre_app_date is None:
+                    # A misread date (e.g. '20/97/2026') can't be checked against the
+                    # delivery date, so a person has to look at it.
                     print(f"Failed to parse pre_app_date: '{pre_app_date_str}'")
+                    self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
+                                    f"The pre-app date was read as '{pre_app_date_str}', which "
+                                    f"isn't a date, so it couldn't be checked. Check the pre-app "
+                                    f"date on the form and in NAV.",
+                                    f"Pre-app date unreadable ({pre_app_date_str})")
                 else:
                     # A misread year (e.g. '08/01/0207' for 2027) gave a delivery date NAV
                     # refuses, so the whole order failed. Only trust a pre-app date within a
@@ -2496,15 +2498,15 @@ class EntryDialog(Toplevel):
         self.default_name_entry = ttk.Entry(form_frame)
         self.default_name_label.grid(row=1, column=0, sticky='e', padx=5, pady=5)
         self.default_name_entry.grid(row=1, column=1, padx=5, pady=5)
-        self.insoles_required_by_label = ttk.Label(form_frame, text="Insoles Required By:")
+        self.insoles_required_by_label = ttk.Label(form_frame, text="Insoles (working days):")
         self.insoles_required_by_entry = ttk.Entry(form_frame)
         self.insoles_required_by_label.grid(row=2, column=0, sticky='e', padx=5, pady=5)
         self.insoles_required_by_entry.grid(row=2, column=1, padx=5, pady=5)
-        self.footware_required_by_label = ttk.Label(form_frame, text="Footware Required By:")
+        self.footware_required_by_label = ttk.Label(form_frame, text="Footwear (working days):")
         self.footware_required_by_entry = ttk.Entry(form_frame)
         self.footware_required_by_label.grid(row=3, column=0, sticky='e', padx=5, pady=5)
         self.footware_required_by_entry.grid(row=3, column=1, padx=5, pady=5)
-        self.adaptions_required_by_label = ttk.Label(form_frame, text="Adaptions Required By:")
+        self.adaptions_required_by_label = ttk.Label(form_frame, text="AFO, KAFO, A&R (working days):")
         self.adaptions_required_by_entry = ttk.Entry(form_frame)
         self.adaptions_required_by_label.grid(row=4, column=0, sticky='e', padx=5, pady=5)
         self.adaptions_required_by_entry.grid(row=4, column=1, padx=5, pady=5)
@@ -2555,7 +2557,7 @@ def create_required_by_data_tab(notebook):
     title_label.pack(pady=5)
 
     # Description label with information symbol
-    description_label = ttk.Label(required_by_tab, text="\u2139 You can change the reqired by date for different clinics here.", font=FONT_PAGE_INTRO)
+    description_label = ttk.Label(required_by_tab, text="\u2139 You can change how many working days each clinic gets here. Weekends and holidays are skipped.", font=FONT_PAGE_INTRO)
     description_label.pack(pady=5)
 
     # Frame for Treeview and scrollbars
@@ -2565,14 +2567,14 @@ def create_required_by_data_tab(notebook):
     tree = ttk.Treeview(tree_frame, columns=('Sell_to_Customer_No', 'default_name', 'Insoles_required_by', 'footware_required_by', 'Adaptions_required_by'), show='headings')
     tree.heading('Sell_to_Customer_No', text='Sell to Customer No')
     tree.heading('default_name', text='Default Name')
-    tree.heading('Insoles_required_by', text='Insoles Required By')
-    tree.heading('footware_required_by', text='Footware Required By')
-    tree.heading('Adaptions_required_by', text='Adaptions Required By')
+    tree.heading('Insoles_required_by', text='Insoles (working days)')
+    tree.heading('footware_required_by', text='Footwear (working days)')
+    tree.heading('Adaptions_required_by', text='AFO, KAFO, A&R (working days)')
     tree.column('Sell_to_Customer_No', width=150, anchor='center')
     tree.column('default_name', width=200, anchor='w')
-    tree.column('Insoles_required_by', width=100, anchor='center')
-    tree.column('footware_required_by', width=100, anchor='center')
-    tree.column('Adaptions_required_by', width=100, anchor='center')
+    tree.column('Insoles_required_by', width=150, anchor='center')
+    tree.column('footware_required_by', width=150, anchor='center')
+    tree.column('Adaptions_required_by', width=200, anchor='center')
 
     # Scrollbars
     vertical_scrollbar = ttk.Scrollbar(tree_frame, orient='vertical', command=tree.yview)
@@ -2734,8 +2736,9 @@ def create_holidays_tab(notebook):
 
     description_label = ttk.Label(
         holidays_tab,
-        text="\u2139 Delivery dates that fall in these ranges are rolled forward to the next working day. "
-             "Add ranges as DD/MM/YYYY (single-day ranges: start = end).",
+        text="\u2139 These days are not counted as working days for delivery dates. England bank holidays "
+             "and 24 Dec - 1 Jan are skipped automatically, so only add other closures here (e.g. "
+             "one-off bank holidays). Add ranges as DD/MM/YYYY (single-day ranges: start = end).",
         font=FONT_PAGE_INTRO,
         wraplength=700,
         justify='center',

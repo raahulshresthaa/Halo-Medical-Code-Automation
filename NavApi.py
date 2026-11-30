@@ -108,6 +108,8 @@ def parse_pre_app_date(date_str):
         return None
     # Remove "Date:" prefix if present
     date_str = re.sub(r'^Date:\s*', '', date_str).strip()
+    # The reader leaves spaces round the separators of a handwritten date: '29 /12 /2026'
+    date_str = re.sub(r'\s*([./-])\s*', r'\1', date_str)
     formats = ["%d.%m.%y", "%d.%m.%Y", "%d/%m/%y", "%d/%m/%Y", "%Y-%m-%d"]
     for fmt in formats:
         try:
