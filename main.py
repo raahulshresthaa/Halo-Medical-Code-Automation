@@ -79,7 +79,7 @@ VERSION = "8.0.0"
 
 # Centralized dictionary for model IDs
 MODEL_IDS = {
-    "Insoles": "InsoleFullReaderV21",
+    "Insoles": "InsoleFullReaderV22",
     "AFOs": "AfoReaderV18",
     "Bespoke": "BespokeReaderFullV24",
     "Modular": "ModularReaderFullV15",
