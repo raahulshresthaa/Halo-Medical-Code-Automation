@@ -510,6 +510,19 @@ def correct_creation_date_year(read_date, today=None):
     return read_date
 
 
+# Letters that start a hospital ID, so are never split from the number that follows them
+# (RWH123456, RWHT1234567, Rwh1234567, DIS123456...). Seen in the logs, Nov 2026.
+HOSPITAL_ID_PREFIXES = ('RWH', 'DIS', 'GEH', 'MRN')
+
+
+def is_written_name(text):
+    """True for a name written normally - capital first, then lower case (Jane, O'Neil,
+    Mary-Jane, Zoë) - and not the letters of a hospital ID."""
+    if text.upper().startswith(HOSPITAL_ID_PREFIXES):
+        return False
+    return text == text.title() and any(c.islower() for c in text)
+
+
 def move_number_after_name(patient_name):
     """Move a hospital number written between the names to the end ("Jane 1234567 Smith" ->
     "Jane Smith 1234567"), which the team used to do by hand in NAV.
@@ -518,8 +531,23 @@ def move_number_after_name(patient_name):
     list to keep up to date. Only a single plain number of 5+ digits with a name either side is
     moved. Anything else is returned unchanged: a number already first or last (Kingston puts it
     first on purpose), a short stray digit, two numbers, or letters mixed with digits.
+
+    A number of 5+ digits stuck to a name with no space ("Jane1234567 Smith", BP689974) is split
+    off first, so it is then moved like any other. Only a name written normally (capital first,
+    then lower case, e.g. Jane, O'Neil, Mary-Jane) is split: hospital IDs that start with letters
+    (RWH123456, Rwh1234567, DIS123456...) are left whole, and so is anything in capitals.
     """
-    words = patient_name.split()
+    words = []
+    for word in patient_name.split():
+        stuck = (re.fullmatch(r'(\D*[^\W\d_])(\d{5,})', word)
+                 or re.fullmatch(r'(\d{5,})([^\W\d_]\D*)', word))
+        name = stuck and next(part for part in stuck.groups() if not part.isdigit())
+        if stuck and is_written_name(name):
+            words.extend(stuck.groups())
+        else:
+            words.append(word)
+    if len(words) != len(patient_name.split()):
+        patient_name = ' '.join(words)  # a stuck number was split off
     with_digits = [i for i, word in enumerate(words) if any(c.isdigit() for c in word)]
     if len(with_digits) != 1:
         return patient_name
