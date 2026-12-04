@@ -77,7 +77,7 @@ import requests.exceptions
 import urllib.parse
 
 # Version number
-VERSION = "8.0.0"
+VERSION = "8.0.1"
 
 # Centralized dictionary for model IDs
 MODEL_IDS = {

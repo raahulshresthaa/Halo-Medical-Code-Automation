@@ -295,6 +295,9 @@ def form_orthosis(content):
     Lining / Top Cover adds ' - Covering'; both gives ' - Additions - Covering'.
     """
     d = _form_fields(content)
+    # Cradle and hand mould aren't handled yet - skipped even if TCI or Simple is ticked as well.
+    if any(d.get(f'insole type {kind}') == 'selected' for kind in ('cradle', 'hand mould')):
+        return None, None
     if d.get('insole type tci') == 'selected':
         orthosis_type, category = 'CAD Insoles', 'CAD Insoles'
     elif d.get('insole type simple') == 'selected':
@@ -440,10 +443,15 @@ def create_production_order(sales_order_no, auto_doc_ref, clinic, order_category
                             form_content=''):
     """Add the production order. Returns (ok, message). Never raises."""
     try:
-        # Hand moulded (and poly / carbon base) insoles aren't a SharePoint category yet - ignore.
+        # Only TCI and Simple insoles go on the list for now. Hand moulded (and poly / carbon
+        # base) and cradle insoles are ignored, like AFOs. Dec 2026: cradle used to slip through
+        # as 'CAD Insoles', because the NAV category alone (MILLED INSOLES) can't tell it from a TCI.
         if (order_category_code or '').upper() in IGNORED_CATEGORY_CODES:
             return True, (f"Hand moulded insole - no SharePoint production order is made for "
                           f"{sales_order_no} yet.")
+        if form_orthosis(form_content)[0] is None:
+            return True, (f"Not a TCI or Simple insole (e.g. cradle or hand moulded) - no "
+                          f"SharePoint production order is made for {sales_order_no} yet.")
         values = build_values(sales_order_no, auto_doc_ref, clinic, order_category_code,
                               request_delivery_date, quantity, extremity, patient_no, form_content)
         destination = destination_for(values['orthosis_type'])
