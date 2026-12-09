@@ -562,6 +562,50 @@ def move_number_after_name(patient_name):
     return ' '.join(words + [number])
 
 
+# One code line from the AI: B54C, B55B x2, P15 x4, D14/A, TARIFF TCI'S x2, WALES-POLYPROP, BNS45.
+# Capitals, digits, spaces and / ' & - only, optional "x N" - so a sentence never matches.
+CODE_LINE = re.compile(r"[A-Z0-9][A-Z0-9 /'&-]{0,39}?(\s*[xX]\s*\d+)?")
+# "**Final Codes:**", "Final codes:", "**Final Codes**:" - it must have the colon, so "the final
+# codes stay the same" in the AI's working out is never taken for the heading.
+FINAL_CODES_HEADING = re.compile(r"\**[ \t]*final codes[ \t]*(?:\*\*[ \t]*:|:[ \t]*\*\*|:)", re.IGNORECASE)
+
+
+def extract_final_codes(reply):
+    """The code lines from the AI's reply, and the reply rebuilt with the heading put back if it
+    was missing (None if nothing needed putting back).
+
+    Normally the codes come after the LAST "**Final Codes:**" (any capitals, with or without the
+    bold or colon), one per line, up to the first blank or "----" line.
+
+    Dec 2026: sometimes the AI replies with ONLY the code list and no heading (AFOs A1436625,
+    MT934201, and 3 in the October crawl). The app read that as "no codes" and uploaded the order
+    with no code lines.
+    Now, with no heading, the lines at the very end of the reply are used IF every one of them
+    looks like a code - a reply that ends in a sentence still gives no codes.
+    """
+    reply = reply or ''
+    headings = list(FINAL_CODES_HEADING.finditer(reply))
+    if headings:
+        codes = []
+        for line in reply[headings[-1].end():].strip().split('\n'):
+            stripped = line.strip()
+            if not stripped or all(c == '-' for c in stripped):
+                break  # stop at a blank or separator line
+            codes.append(stripped)
+        return codes, None
+    lines = reply.rstrip().split('\n')
+    codes = []
+    while lines and CODE_LINE.fullmatch(lines[-1].strip()):
+        codes.insert(0, lines.pop().strip())
+    if not codes:
+        return [], None
+    note = "The AI left out the Final Codes heading - the codes were read from the end of its reply."
+    rebuilt = '\n'.join(lines).rstrip()
+    rebuilt = (rebuilt + "\n\n" if rebuilt else "") + f"({note})\n\n**Final Codes:**\n" + '\n'.join(codes)
+    print(note)
+    return codes, rebuilt
+
+
 def format_date_display(iso_or_date):
     """Format YYYY-MM-DD or date as DD/MM/YYYY for the UI."""
     if isinstance(iso_or_date, datetime.date):
@@ -1064,20 +1108,12 @@ class PdfButtonHandler:
                 return already
             price_codes, ai_input = self.get_price_codes_from_content(content, logic_content)
             print(f"Price codes received: {price_codes}")
-            # Extract codes from the last occurrence of "**Final Codes:**"
-            sections = price_codes.split('**Final Codes:**')
-            if len(sections) > 1:
-                last_section = sections[-1].strip()
-                lines = last_section.split('\n')
-                final_codes = []
-                for line in lines:
-                    stripped = line.strip()
-                    if stripped and not all(c == '-' for c in stripped):
-                        final_codes.append(stripped)
-                    else:
-                        break # Stop at separator line
-            else:
-                final_codes = []
+            final_codes, rebuilt_reply = extract_final_codes(price_codes)
+            if rebuilt_reply:
+                # The AI left out the **Final Codes:** heading. The reply now has it put back, so
+                # the results box, the log and Copy to Clipboard show the codes like any other order.
+                price_codes = rebuilt_reply
+            if not final_codes:
                 print("No final codes found in the response.")
             # The AI step can add codes from the notes, but knows nothing about tariffs. Take off
             # any it added that the clinic's tariff already covers - from the codes sent to NAV
