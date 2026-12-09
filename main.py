@@ -69,7 +69,7 @@ from generate_code_logic import (
 )
 from config_files import config_path, config_write_path
 from bank_holidays import bank_holiday_ranges
-from NavApi import create_sales_order, parse_pre_app_date, find_existing_order
+from NavApi import create_sales_order, parse_pre_app_date, find_existing_order, TEST_COMPANY_LABEL
 from sharepoint_production import (create_production_order, quantity_and_extremity,
                                    nav_patient_number, missing_settings_files)
 import concurrent.futures
@@ -4459,6 +4459,11 @@ def update_missing_contacts_count():
 def refresh_status_indicators():
     """Update the users-online text and the Missing Contacts count. Runs every 30 seconds, so
     other people's orders and edits show up too."""
+    if TEST_COMPANY_LABEL:
+        # Pointed at a test copy of NAV - TEST or TRAIN in orange, instead of "online"/"offline".
+        users_online_label.config(text=f"{TEST_COMPANY_LABEL}  ·", bootstyle='warning')
+        update_missing_contacts_count()
+        return
     copies = count_running_copies()
     # 0 means this isn't the deployed app (e.g. run from Python on a dev PC); None means
     # Windows couldn't say. Either way it isn't counting the VM's users.

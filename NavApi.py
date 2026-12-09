@@ -67,6 +67,11 @@ username = read_nav_config_file('nav_username.txt', 'NAV Username')
 password = read_nav_config_file('nav_password.txt', 'NAV Password')
 
 encoded_company = urllib.parse.quote(company)
+# A test copy of NAV ("TEST Medfac UK", "TRAIN Halo Medical"), not live: 'TEST' or 'TRAIN',
+# else None. Shown in the bottom-right corner of the app, so a test copy is never mistaken for
+# the real one.
+TEST_COMPANY_LABEL = next((word for word in ('TEST', 'TRAIN')
+                           if company.strip().upper().startswith(word)), None)
 headers = {
     "Content-Type": "application/json",
     "Accept": "application/json"
