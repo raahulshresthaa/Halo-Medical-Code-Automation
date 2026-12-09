@@ -77,7 +77,7 @@ import requests.exceptions
 import urllib.parse
 
 # Version number
-VERSION = "8.0.1"
+VERSION = "8.0.2"
 
 # Centralized dictionary for model IDs
 MODEL_IDS = {
@@ -2375,6 +2375,16 @@ def attempt_nav_upload(customer_no, prescriber, original_order_date, request_del
         sales_order_no = result.get('sales_order_no', None)
         error_messages = result.get('error_messages', [])
         already_exists = result.get('already_exists', False)
+        # Every NAV step (duplicate check, numbers tried, NAV's answers), for working out
+        # failures later. One line each, starting [NAV], so the logs can be searched.
+        nav_log = result.get('nav_log', [])
+        for line in nav_log:
+            print(f"[NAV] {line}")
+        if log_file_path and nav_log:
+            with open(log_file_path, 'a', encoding='utf-8') as f:
+                for line in nav_log:
+                    f.write(f"[NAV] {line}\n")
+                f.write(f"[NAV] {datetime.datetime.now():%H:%M:%S} upload finished\n")
 
         # If the order was already in NAV, don't re-post anything (no duplicate
         # work ticket / lines). Surface a single clear message and bail out.
@@ -2459,11 +2469,16 @@ def attempt_nav_upload(customer_no, prescriber, original_order_date, request_del
                             ui_msg = f"❌ Sell-to customer number '{customer_no_from_error}' not found in NAV or app database."
                     else:
                         ui_msg = "❌ Error uploading to NAV. Please check order details."
+                elif "See the [NAV] lines" in error:
+                    # NAV kept saying the order number was taken (see NavApi._create_order_header).
+                    ui_msg = ("❌ NAV wouldn't accept a new sales order number, so no order was "
+                              "created. Nothing is wrong with the form. Try again in a few minutes, "
+                              "and tell Hamish if it keeps happening.")
                 else:
                     ui_msg = "❌ Error uploading to NAV. Please check order details."
                 ui_messages.append((ui_msg, 'error'))
                 log_messages.append(f"[ERROR] {error}")
-      
+
         if log_file_path:
             with open(log_file_path, 'a', encoding='utf-8') as f:
                 for log_msg in log_messages:

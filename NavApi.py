@@ -6,6 +6,8 @@ import urllib.parse
 import re
 import datetime
 import os
+import random
+import time
 import base64
 from config_files import config_path, config_write_path
 import tkinter as tk
@@ -151,8 +153,143 @@ def find_existing_order(auto_doc_ref, sell_to_customer_no, timeout=10):
     return 'new', None
 
 
+# --- Sales order numbers -------------------------------------------------------------------
+# The app numbers its own orders GB-SOA00001, GB-SOA00002... (staff orders in NAV are GB-SO).
+# It asks NAV for the highest GB-SOA number and uses the next one.
+#
+# Dec 2026: on 7-8 Dec every order failed for 7 hours. About 70 numbers after the last one the
+# app could see were already taken, but NAV wasn't showing those orders to the app, so it kept
+# choosing taken numbers - and it only ever tried the next 5. Now, when a number is taken, it asks
+# NAV again (another copy of the app may have just used it) and, after a few clashes in a row,
+# jumps further each time, so a hidden block is passed in a few tries. Gaps in the numbers are
+# harmless. Every step is written to the order's log as [NAV] lines.
+SOA_PREFIX = 'GB-SOA'
+MAX_HEADER_ATTEMPTS = 40      # tries before giving up on making the order
+MAX_JUMP = 64                 # the biggest single step forward after repeated clashes
+MAX_DISTANCE = 2000           # never go further than this past the highest number NAV shows
+NAV_TIMEOUT = 30              # seconds to wait for NAV to answer one request
+
+
+def _soa_number(order_no):
+    """12345 for 'GB-SOA12345', else None."""
+    match = re.fullmatch(rf"{SOA_PREFIX}(\d+)", str(order_no or ''))
+    return int(match.group(1)) if match else None
+
+
+def _highest_soa(nav_log, last_seen=None):
+    """The highest GB-SOA number NAV shows the app, or None if NAV couldn't be asked.
+
+    Reads the top 10 by number and takes the biggest as a NUMBER, so the sort being by text
+    can't mislead it (as text, GB-SOA99999 comes after GB-SOA100000)."""
+    query = f"$filter=startswith(No,'{SOA_PREFIX}')&$orderby=No desc&$top=10&$select=No"
+    url = f"{nav_url}/Company('{encoded_company}')/SalesOrderService?{query}"
+    try:
+        response = requests.get(url, headers=headers, auth=auth, timeout=NAV_TIMEOUT)
+    except requests.RequestException as e:
+        nav_log.append(f"highest {SOA_PREFIX}: NAV didn't reply ({type(e).__name__})")
+        return None
+    if response.status_code != 200:
+        nav_log.append(f"highest {SOA_PREFIX}: NAV replied {response.status_code}: "
+                       f"{response.text[:200]}")
+        return None
+    try:
+        numbers = [n for n in (_soa_number(o.get('No')) for o in response.json()['value'])
+                   if n is not None]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        nav_log.append(f"highest {SOA_PREFIX}: NAV's reply couldn't be read")
+        return None
+    highest = max(numbers) if numbers else 0
+    if highest != last_seen:  # only logged when it changes, to keep the log short
+        nav_log.append(f"highest {SOA_PREFIX} NAV shows: {SOA_PREFIX}{highest:05d}")
+    return highest
+
+
+def _nav_error(response):
+    """(NAV's error code, NAV's message) from a failed reply."""
+    try:
+        error = response.json().get('error', {})
+        return error.get('code', ''), error.get('message', '')
+    except (ValueError, AttributeError):
+        return '', response.text[:300]
+
+
+def _create_order_header(order_data, auto_doc_ref, sell_to_customer_no, nav_log):
+    """Create the sales order header in NAV with the next free GB-SOA number.
+
+    Returns (sales_order_no, NAV's copy of the order or None, error message or None)."""
+    post_url = f"{nav_url}/Company('{encoded_company}')/SalesOrderService"
+    highest = _highest_soa(nav_log)
+    if highest is None:
+        return None, None, "Could not get the latest sales order number from NAV. No order was created."
+    start = highest
+    next_num = highest + 1
+    clashes = 0          # numbers found taken, in a row
+    tries = 0
+    for attempt in range(1, MAX_HEADER_ATTEMPTS + 1):
+        if next_num > start + MAX_DISTANCE:
+            break
+        tries = attempt
+        order_no = f"{SOA_PREFIX}{next_num:05d}"
+        order_data["No"] = order_no
+        started = time.monotonic()
+        try:
+            response = requests.post(post_url, headers=headers, data=json.dumps(order_data),
+                                     auth=auth, timeout=NAV_TIMEOUT)
+        except requests.RequestException as e:
+            # NAV may have made the order and the reply got lost - check before trying again,
+            # or the order could be made twice.
+            nav_log.append(f"try {attempt}: {order_no} -> no reply from NAV ({type(e).__name__}, "
+                           f"{time.monotonic() - started:.1f}s)")
+            state, found = find_existing_order(auto_doc_ref, sell_to_customer_no)
+            if state == 'exists':
+                nav_log.append(f"re-check: the order was made after all, as {found}")
+                return found, None, None
+            if state == 'unknown':
+                nav_log.append(f"re-check: NAV still not answering ({found})")
+                return None, None, (f"NAV stopped replying while creating the order, and couldn't "
+                                    f"be checked afterwards. Check NAV for {auto_doc_ref} before "
+                                    f"running it again.")
+            nav_log.append("re-check: not made - trying again")
+            time.sleep(2)
+            continue
+        seconds = time.monotonic() - started
+        if response.status_code == 201:
+            nav_log.append(f"try {attempt}: {order_no} -> created ({seconds:.1f}s)")
+            try:
+                return order_no, response.json(), None
+            except ValueError:
+                return order_no, None, None
+        code, message = _nav_error(response)
+        nav_log.append(f"try {attempt}: {order_no} -> {response.status_code} {code} ({seconds:.1f}s)")
+        if code == 'Internal_EntityWithSameKeyExists':
+            clashes += 1
+            # Ask again: another copy of the app may have just used this number.
+            now_highest = _highest_soa(nav_log, last_seen=highest)
+            if now_highest is not None:
+                highest = now_highest
+            step = 1 if clashes <= 3 else min(2 ** (clashes - 3), MAX_JUMP)
+            next_num = max(next_num + step, (now_highest or 0) + 1)
+            # A short random wait, so two copies of the app that clash don't keep clashing.
+            time.sleep(random.uniform(0.1, 0.6))
+            continue
+        if 'locked by another user' in message:
+            # Someone else is saving an order in NAV at the same moment - wait, then same number.
+            nav_log.append(f"   NAV: {message[:200]}")
+            time.sleep(min(2 * attempt, 10))
+            continue
+        nav_log.append(f"   NAV: {message[:300]}")
+        return None, None, f"Failed to create sales order: {response.status_code} - {response.text}"
+    nav_log.append(f"gave up after {tries} tries: {clashes} numbers taken, last tried "
+                   f"{order_data['No']}")
+    return None, None, (f"Failed to create sales order after {tries} tries (numbers taken from "
+                        f"{SOA_PREFIX}{start + 1:05d} onwards, or NAV busy). See the [NAV] lines "
+                        f"in the log.")
+
+
 def create_sales_order(sell_to_customer_no, prescriber, original_order_date, request_delivery_date, auto_doc_ref, order_category_code, form_type, final_codes=None, patient_name=None, gender=None, pre_app_date=None, external_document_no=None):
     print(f"Starting create_sales_order for customer {sell_to_customer_no} with auto_doc_ref {auto_doc_ref}")
+    # Every NAV step, written to the order's log as [NAV] lines.
+    nav_log = [f"{datetime.datetime.now():%H:%M:%S} upload started"]
     error_messages = []
     sales_order_no = None
     nav_order = None  # NAV's own copy of the created order (clinic name, patient number...)
@@ -160,7 +297,7 @@ def create_sales_order(sell_to_customer_no, prescriber, original_order_date, req
     # Check if the sales order already exists
     filter_existing = f"$filter=Pad_No eq '{auto_doc_ref}' and Sell_to_Customer_No eq '{sell_to_customer_no}'"
     check_url = f"{nav_url}/Company('{encoded_company}')/SalesOrderService?{filter_existing}"
-    check_response = requests.get(check_url, headers=headers, auth=auth)
+    check_response = requests.get(check_url, headers=headers, auth=auth, timeout=NAV_TIMEOUT)
 
     # Duplicate safety net. This check used to treat ANY failed answer from NAV (an error
     # status, or a reply it couldn't read) as "not in NAV yet" and go on to create the order -
@@ -177,8 +314,9 @@ def create_sales_order(sell_to_customer_no, prescriber, original_order_date, req
                      f"(NAV replied {check_response.status_code}: {check_response.text[:300]}). "
                      f"No order was created, to avoid a duplicate.")
         print(f"❌ {error_msg}")
+        nav_log.append(f"duplicate check: NAV replied {check_response.status_code}")
         return {'success': False, 'sales_order_no': None, 'error_messages': [error_msg],
-                'duplicate_check_failed': True}
+                'duplicate_check_failed': True, 'nav_log': nav_log}
 
     if existing_orders:
         existing_order = existing_orders[0]
@@ -187,56 +325,14 @@ def create_sales_order(sell_to_customer_no, prescriber, original_order_date, req
         # No pop-up here any more: this ran on the worker thread and was a second, separate
         # pop-up. main.py shows it in the single end-of-order pop-up instead.
         print(message)
-        return {'success': True, 'sales_order_no': sales_order_no, 'error_messages': [message], 'already_exists': True}
+        nav_log.append(f"duplicate check: already in NAV as {sales_order_no}")
+        return {'success': True, 'sales_order_no': sales_order_no, 'error_messages': [message], 'already_exists': True,
+                'nav_log': nav_log}
     else:
-        filter_soa = "$filter=startswith(No,'GB-SOA')&$orderby=No desc&$top=2"
-        get_url = f"{nav_url}/Company('{encoded_company}')/SalesOrderService?{filter_soa}"
-        response = requests.get(get_url, headers=headers, auth=auth)
-        
-        if response.status_code != 200:
-            error_msg = f"Failed to get top SOA orders: {response.status_code} - {response.text}"
-            print(f"❌ {error_msg}")
-            error_messages.append(error_msg)
-            return {'success': False, 'sales_order_no': None, 'error_messages': error_messages}
-        
-        orders = response.json()['value']
-        if len(orders) >= 2:
-            last_soa = orders[0]['No']
-            second_last_soa = orders[1]['No']
-            print(f"Top two SOA orders: {last_soa} and {second_last_soa}")
-            
-            match_last = re.match(r"(GB-SOA)(\d+)", last_soa)
-            match_second = re.match(r"(GB-SOA)(\d+)", second_last_soa)
-            
-            if match_last and match_second:
-                last_num = int(match_last.groups()[1])
-                second_num = int(match_second.groups()[1])
-                
-                if last_num - second_num == 1:
-                    next_num = last_num + 1
-                else:
-                    next_num = max(last_num, second_num) + 1
-            else:
-                error_msg = "Could not parse top SOA numbers."
-                error_messages.append(error_msg)
-                return {'success': False, 'sales_order_no': None, 'error_messages': error_messages}
-        elif len(orders) == 1:
-            last_soa = orders[0]['No']
-            match = re.match(r"(GB-SOA)(\d+)", last_soa)
-            if match:
-                next_num = int(match.groups()[1]) + 1
-            else:
-                error_msg = f"Could not parse SOA number: {last_soa}"
-                error_messages.append(error_msg)
-                return {'success': False, 'sales_order_no': None, 'error_messages': error_messages}
-        else:
-            next_num = 1
-        
-        next_no = f"GB-SOA{next_num:05d}"
-        external_doc_no = f"RS-AI-ORDER-{next_no[-4:]}"
+        nav_log.append(f"duplicate check: {auto_doc_ref} is not in NAV yet - creating a new order")
         today = datetime.date.today().strftime("%Y-%m-%d")
         order_data = {
-            "No": next_no,
+            "No": None,  # filled in by _create_order_header
             "Sell_to_Customer_No": sell_to_customer_no,
             "Original_Order_Date": original_order_date,
             "Order_Date": original_order_date,
@@ -257,42 +353,16 @@ def create_sales_order(sell_to_customer_no, prescriber, original_order_date, req
             print(f"Pre App Date (Formatted): {pre_app_date}")
             order_data["Pre_appointed_Date"] = pre_app_date
 
-        post_url = f"{nav_url}/Company('{encoded_company}')/SalesOrderService"
-        
-        max_attempts = 5
-        attempt = 0
-        while attempt < max_attempts:
-            order_data["No"] = next_no
-            create_response = requests.post(post_url, headers=headers, data=json.dumps(order_data), auth=auth)
-            if create_response.status_code == 201:
-                sales_order_no = next_no
-                try:
-                    nav_order = create_response.json()
-                except ValueError:
-                    nav_order = None
-                break
-            elif create_response.status_code == 400:
-                try:
-                    error_data = create_response.json()
-                    if error_data.get("error", {}).get("code") == "Internal_EntityWithSameKeyExists":
-                        next_no = increment_order_no(next_no)
-                        attempt += 1
-                    else:
-                        error_msg = f"Failed to create sales order: {create_response.status_code} - {create_response.text}"
-                        error_messages.append(error_msg)
-                        return {'success': False, 'sales_order_no': None, 'error_messages': error_messages}
-                except json.JSONDecodeError:
-                    error_msg = f"Failed to create sales order: {create_response.status_code} - {create_response.text}"
-                    error_messages.append(error_msg)
-                    return {'success': False, 'sales_order_no': None, 'error_messages': error_messages}
-            else:
-                error_msg = f"Failed to create sales order: {create_response.status_code} - {create_response.text}"
-                error_messages.append(error_msg)
-                return {'success': False, 'sales_order_no': None, 'error_messages': error_messages}
-        else:
-            error_msg = f"Failed to create sales order after {max_attempts} attempts."
+        sales_order_no, nav_order, error_msg = _create_order_header(
+            order_data, auto_doc_ref, sell_to_customer_no, nav_log)
+        if error_msg:
             error_messages.append(error_msg)
-            return {'success': False, 'sales_order_no': None, 'error_messages': error_messages}
+            return {'success': False, 'sales_order_no': None, 'error_messages': error_messages,
+                    'nav_log': nav_log}
+        if nav_order is None:
+            # Made, but NAV's reply was lost (no reply, then found on a re-check) - the lines
+            # below still go on. Only the SharePoint patient number needs NAV's copy.
+            nav_log.append(f"{sales_order_no}: NAV's copy of the order wasn't returned")
 
     filter_medical = f"$filter=Document_No eq '{sales_order_no}'"
     medical_get_url = f"{nav_url}/Company('{encoded_company}')/MedicalDetails?{filter_medical}"
@@ -376,18 +446,11 @@ def create_sales_order(sell_to_customer_no, prescriber, original_order_date, req
                 error_messages.append(error_msg)
 
     success = len(error_messages) == 0
+    nav_log.append(f"{sales_order_no}: {len(error_messages)} problem(s) adding the details and lines"
+                   if error_messages else f"{sales_order_no}: details and lines added")
     return {'success': success, 'sales_order_no': sales_order_no, 'error_messages': error_messages,
-            'nav_order': nav_order}
+            'nav_order': nav_order, 'nav_log': nav_log}
 
-def increment_order_no(order_no):
-    match = re.match(r"(GB-SOA)(\d+)", order_no)
-    if match:
-        prefix, number = match.groups()
-        next_number = int(number) + 1
-        return f"{prefix}{next_number:05d}"
-    else:
-        raise ValueError(f"Invalid order number format: {order_no}")
-    
 def get_next_medical_detail_line_no(document_no, step=10000):
     """Return the next free Line_No for MedicalDetails on the given document.
 
