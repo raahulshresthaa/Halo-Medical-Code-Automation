@@ -1215,9 +1215,9 @@ class PdfButtonHandler:
             if customer_no in tariff_wales_customer_nos:
                 self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
                                 "Wales clinic.", "Wales clinic")
-            # The External Document No. for this clinic (DNI/<ref>, the ref alone, a blanket order
-            # number, or Hackney Ark's form number + blanket number). When the real number can't
-            # be filled in, it goes as DNI/<ref> and the code checker is told what to add.
+            # The External Document No. for this clinic (DNI/<ref>, the ref alone, or Hackney
+            # Ark's form number + blanket number). When the clinic's real number can't be sent,
+            # it goes as DNI/<ref> and the code checker is told what to change it to.
             # For Hackney Ark the PDF's own text is a backup place to find the HNKLLN10/ number,
             # if the reader didn't pick it up - only read for that clinic.
             texts = [content]
@@ -1226,8 +1226,7 @@ class PdfButtonHandler:
             external_doc_no, reminder = external_document(customer_no, AutoDocRef, *texts)
             if reminder:
                 self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
-                                f"{reminder}. The External Document No. was sent as "
-                                f"{external_doc_no} - change it in NAV.",
+                                f"{reminder}. The app sent it as {external_doc_no}.",
                                 reminder)
             if not os.path.exists(clinician_db_path):
                 error_msg = f"Error: Clinician database file not found at {clinician_db_path}"
