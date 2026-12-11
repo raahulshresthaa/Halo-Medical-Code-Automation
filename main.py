@@ -83,7 +83,7 @@ VERSION = "8.0.3"
 MODEL_IDS = {
     "Insoles": "InsoleFullReaderV22",
     "AFOs": "AfoReaderV18",
-    "Bespoke": "BespokeReaderFullV24",
+    "Bespoke": "BespokeReaderFullV25",
     "Modular": "ModularReaderFullV15",
     "Kafo": "KafoFormReaderV3",
     "Repairs": "RepairsReaderV2",
