@@ -27,7 +27,7 @@ The application now uses a **hybrid AI and manual coding approach**, where manua
   - **Modular Forms**
 - **Tariff Code Support**: Provides tariff codes for selected clinics to further streamline coding workflows.
 - **Fast Processing Time**: The entire extraction and price coding process takes about **5 seconds**, allowing the department to handle a high volume of forms efficiently.
-- **NAV Upload**: Creates the sales order in NAV, with a requested delivery date of 10 working days from the form's creation date (20 for footwear). Weekends, England bank holidays, 24 December to 1 January and any dates in the Holiday tab are skipped. If the form's pre-app date is too soon, the order is flagged so a query can be raised with the clinic.
+- **NAV Upload**: Creates the sales order in NAV, with a requested delivery date of 10 working days from the form's creation date (20 for footwear). Weekends, England bank holidays, 24 December to 1 January and any dates in the Holiday tab are skipped. If the form's pre-app date is too soon, or before the form was created, it is left blank in NAV and the order is flagged so a query can be raised with the clinic.
 - **SharePoint Production Orders**: TCI and Simple insole orders are also added to the SharePoint production list. Hand moulded and cradle insoles, AFOs and footwear are not added yet.
 - **Results Logging**: Every API call, including the extracted data and the resulting price codes, is recorded in a **results log**. A new log file is generated each day, making it easier to organise and review past results, monitor accuracy, and track any discrepancies.
 

@@ -77,7 +77,7 @@ import requests.exceptions
 import urllib.parse
 
 # Version number
-VERSION = "8.0.2"
+VERSION = "8.0.3"
 
 # Centralized dictionary for model IDs
 MODEL_IDS = {
@@ -510,6 +510,30 @@ def correct_creation_date_year(read_date, today=None):
         if candidate <= today:
             return candidate
     return read_date
+
+
+def check_pre_app_date(pre_app_date, creation_dt, delivery_dt):
+    """Decide whether a pre-app date (YYYY-MM-DD) can go on NAV.
+
+    Returns (date, short, note): the date to send and no text, or None and the query to raise.
+    A date before the form was created is impossible (Dec 2026: clinics typed "16/01/2026" for
+    2027), and one before the delivery date is too soon for the order to be made. Neither goes on
+    NAV - the field is left blank - and the right date is never guessed: the clinic is asked.
+    """
+    if not pre_app_date:
+        return None, None, None
+    pre_app_dt = datetime.date.fromisoformat(pre_app_date)
+    if pre_app_dt < creation_dt:
+        short = "Raise a query with clinic - pre-app date is before the form was created"
+        reason = (f"The form says the appointment is {format_date_display(pre_app_dt)}, but it was "
+                  f"created on {format_date_display(creation_dt)}.")
+    elif pre_app_dt < delivery_dt:
+        short = "Raise a query with clinic - pre-app date is too soon"
+        reason = (f"The appointment is {format_date_display(pre_app_dt)}, but the order needs until "
+                  f"{format_date_display(delivery_dt)}.")
+    else:
+        return pre_app_date, None, None
+    return None, short, f"{short}. {reason} The pre-app date has been left blank on NAV."
 
 
 # Letters that start a hospital ID, so are never split from the number that follows them
@@ -1232,15 +1256,13 @@ class PdfButtonHandler:
             last_requested_delivery_date = request_delivery_date
             self.root.after(0, set_delivery_date_display, request_delivery_date)
             log_delivery_date(log_file_path, creation_dt, required_by_days, delivery_dt)
-            # A pre-app date before the delivery date means the clinic's appointment is too
-            # soon for us to make the order in time. The order still goes on NAV with the
-            # normal date, but someone has to raise a query so the clinic can move it.
-            if pre_app_date and datetime.date.fromisoformat(pre_app_date) < delivery_dt:
+            # An impossible or too-soon pre-app date never goes on NAV: it is left blank and
+            # someone raises a query with the clinic. The order still goes on as normal.
+            pre_app_date, query_short, query_note = check_pre_app_date(
+                pre_app_date, creation_dt, delivery_dt)
+            if query_short:
                 self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
-                                f"Raise a query with clinic - pre-app date is too soon. The "
-                                f"appointment is {format_date_display(pre_app_date)}, but the "
-                                f"order needs until {format_date_display(delivery_dt)}.",
-                                "Raise a query with clinic - pre-app date is too soon")
+                                query_note, query_short)
             # Last chance to cancel: once the NAV upload starts the popup X is locked out
             if self.cancelled_by_user():
                 return False, None, [], log_file_path, False
