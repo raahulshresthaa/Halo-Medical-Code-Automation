@@ -77,7 +77,7 @@ import requests.exceptions
 import urllib.parse
 
 # Version number
-VERSION = "8.0.3"
+VERSION = "8.1.0"
 
 # Centralized dictionary for model IDs
 MODEL_IDS = {
@@ -1125,7 +1125,20 @@ class PdfButtonHandler:
         self.kick_reasons = []
         self.pending_warnings = [w for w in self.pending_warnings if w[2] != 'kick']
 
-    def process_api_call(self, content, logic_content, AutoDocRef, clinic, creation_date, patient_name, gender_full, order_category_code, pre_app_date, header_fields=None):
+    def process_api_call(self, *args, **kwargs):
+        """Code and upload one order, then show its sales order number - or that none was made -
+        in the Sales Order box at the top and in Copy to Clipboard (Dec 2026: an order that
+        wasn't sent to NAV was easy to miss, and staff had to hunt for the SO number)."""
+        result = self._process_api_call(*args, **kwargs)
+        sales_order_no, already_exists = result[1], result[4]
+        if sales_order_no:
+            status = f"{sales_order_no} (already in NAV)" if already_exists else sales_order_no
+        else:
+            status = SALES_ORDER_NOT_MADE
+        self.root.after(0, set_sales_order_display, status)
+        return result
+
+    def _process_api_call(self, content, logic_content, AutoDocRef, clinic, creation_date, patient_name, gender_full, order_category_code, pre_app_date, header_fields=None):
         try:
             already = self.check_already_in_nav(content, AutoDocRef, clinic)
             if already:
@@ -3696,7 +3709,7 @@ except Exception as e:
 
 
 # Info frame in main_tab. It spans the full width, lined up with the results box below, and
-# the four boxes share that width equally as the window is resized.
+# the five boxes share that width equally as the window is resized.
 info_frame = ttk.Frame(main_tab)
 info_frame.pack(fill='x', padx=5, pady=(6, 0))
 
@@ -3711,12 +3724,16 @@ datetime_entry = ttk.Entry(info_frame, width=30)
 # codes are displayed, so set_delivery_date_display writes it when it has been worked out.
 delivery_date_label = ttk.Label(info_frame, text='Requested Delivery', font=FONT_CAPTION)
 delivery_date_entry = ttk.Entry(info_frame, width=30)
+# Filled in last, once the NAV upload has finished (set_sales_order_display).
+sales_order_label = ttk.Label(info_frame, text='Sales Order', font=FONT_CAPTION)
+sales_order_entry = ttk.Entry(info_frame, width=30)
 
 for column, (caption, box) in enumerate((
         (auto_doc_ref_label, auto_doc_ref_entry),
         (clinic_label, clinic_entry),
         (datetime_label, datetime_entry),
-        (delivery_date_label, delivery_date_entry))):
+        (delivery_date_label, delivery_date_entry),
+        (sales_order_label, sales_order_entry))):
     info_frame.grid_columnconfigure(column, weight=1, uniform='info_boxes')
     caption.grid(row=0, column=column, sticky='w', padx=5, pady=(0, 3))
     box.grid(row=1, column=column, sticky='ew', padx=5)
@@ -3823,6 +3840,12 @@ nav_upload_locked = threading.Event()
 # previous form's date behind to be copied by mistake.
 last_requested_delivery_date = None
 
+# The sales order number for the order on screen ("GB-SOA15194", "GB-SOA15194 (already in NAV)"),
+# SALES_ORDER_NOT_MADE when the order didn't reach NAV, or None while it is still being worked on.
+# Shown in the Sales Order box and put at the top of Copy to Clipboard.
+SALES_ORDER_NOT_MADE = "NOT MADE - not sent to NAV"
+last_sales_order_status = None
+
 def request_cancel_processing():
     """Called when the user clicks X on the loading popup."""
     global base_message
@@ -3885,11 +3908,13 @@ def clear_results_display():
     before that point (bad AutoDocRef, clinic not found, NAV unreachable...) used to
     leave the PREVIOUS order's codes on screen - easy to mistake for the new one.
     """
-    global last_requested_delivery_date
+    global last_requested_delivery_date, last_sales_order_status
     last_requested_delivery_date = None
+    last_sales_order_status = None
     # Through set_info_entry, so the full text it remembers for re-fitting is cleared too -
     # otherwise resizing the window would bring back the previous order's values.
-    for entry in (auto_doc_ref_entry, datetime_entry, clinic_entry, delivery_date_entry):
+    for entry in (auto_doc_ref_entry, datetime_entry, clinic_entry, delivery_date_entry,
+                  sales_order_entry):
         set_info_entry(entry, '')
     result_text.config(state=tk.NORMAL)
     result_text.delete('1.0', tk.END)
@@ -3966,6 +3991,16 @@ def set_delivery_date_display(date_str):
     """
     set_info_entry(delivery_date_entry, format_date_display(date_str) if date_str else '')
 
+def set_sales_order_display(status):
+    """Show the order's sales order number, or that none was made, once the upload is over.
+    Main thread only (root.after). This is the last step of every order, so with Auto-copy on
+    this is where the codes are copied: by now the number and every kick reason are on screen."""
+    global last_sales_order_status
+    last_sales_order_status = status
+    set_info_entry(sales_order_entry, status)
+    if auto_copy_var.get():
+        copy_final_codes()
+
 def display_results(formatted_datetime, AutoDocRef, clinic, price_codes, messages=None):
     set_info_entry(auto_doc_ref_entry, AutoDocRef)
     set_info_entry(datetime_entry, formatted_datetime)
@@ -4006,8 +4041,9 @@ def display_results(formatted_datetime, AutoDocRef, clinic, price_codes, message
     result_text.see(tk.END)
     result_text.config(state=tk.DISABLED)
 
-        # Automatically copy the final codes if auto-watch is enabled
-    if auto_watch_var.get():
+    # Copied early too, in case the order stops before set_sales_order_display - which copies
+    # again, with the sales order number and any later kicks.
+    if auto_copy_var.get():
         copy_final_codes()
 
 def warning_block_text():
@@ -4049,12 +4085,16 @@ def copy_final_codes():
         # No codes came back (e.g. the AI step failed), but the order was kicked - still copy
         # the reasons, so they can be stamped on the paperwork.
         final_codes_text = "Final Codes:\nNone\n" + warning_block_text().rstrip()
+    elif last_sales_order_status:
+        final_codes_text = ""
     else:
         return
     # The "Kicked to Code Checker:" list is already in the copied text when there are reasons;
     # only add the plain line if, somehow, the order was kicked without one.
     if pdf_handler.kicked_to_code_checker and not pdf_handler.kick_reasons:
         final_codes_text += "\nKicked to Code Checker"
+    if last_sales_order_status:
+        final_codes_text = (f"Sales Order: {last_sales_order_status}\n\n{final_codes_text}").rstrip()
     root.clipboard_clear()
     root.clipboard_append(final_codes_text)
     original_style = copy_codes_button.cget("style")
@@ -4106,6 +4146,10 @@ pdf_handler = PdfButtonHandler(
     model_id_var=model_id_var
 )
 auto_watch_var = tk.BooleanVar(value=False)
+# Auto-copy on/off: on (the default) puts the codes, kicks and sales order number on the
+# clipboard as soon as an order finishes, ready to paste onto the form. It used to happen only
+# with auto-detect on; now it is its own switch.
+auto_copy_var = tk.BooleanVar(value=True)
 
 # Manufacturing on/off. On (the default): an insole order that reaches NAV is also posted to the
 # SharePoint production list. Off: NAV only. The upload runs on a worker thread, which must not
@@ -4317,6 +4361,14 @@ manufacturing_check = ttk.Checkbutton(
     bootstyle='success-round-toggle'
 )
 manufacturing_check.pack(side='left', padx=(22, 0))
+
+auto_copy_check = ttk.Checkbutton(
+    bottom_frame,
+    text="Auto-copy to clipboard",
+    variable=auto_copy_var,
+    bootstyle='success-round-toggle'
+)
+auto_copy_check.pack(side='left', padx=(22, 0))
 
 spacer = ttk.Frame(bottom_frame)
 spacer.pack(side='left', expand=True, fill='x')
