@@ -34,6 +34,7 @@ import requests
 
 from bank_holidays import bank_holiday_ranges
 from config_files import config_path
+from generate_code_logic import parse_order_quantity
 
 # Our name for each value -> the SharePoint internal column name.
 COLUMNS = {
@@ -240,10 +241,8 @@ def quantity_and_extremity(content):
         side = 'Left'
     else:
         side = ''
-    try:
-        quantity = max(1, int(float(d.get('order quantity', '1').replace('x', '').strip() or 1)))
-    except ValueError:
-        quantity = 1
+    # Same rules as the codes: blank or junk is 1, and so is a misread above MAX_ORDER_QUANTITY.
+    quantity = parse_order_quantity(d)
     return quantity, side
 
 

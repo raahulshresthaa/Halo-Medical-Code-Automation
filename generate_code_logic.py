@@ -240,20 +240,43 @@ def parse_content_dict(content):
     return content_dict
 
 
+# The most the order quantity can be before it is treated as a misread. 2 is common and 4 has
+# been seen; anything above 5 isn't believable. Dec 2026: the Order Qty box is a drop-down, and
+# the reader takes its arrow for a 7, so "2" comes back as "27" - which made two orders x54.
+MAX_ORDER_QUANTITY = 5
+
+
+def read_order_quantity(raw):
+    """The order quantity as a whole number, or None if it's blank or not a number."""
+    raw = (raw or '').strip().lower().replace('x', '').strip()
+    if not raw:
+        return None
+    try:
+        return int(float(raw))
+    except ValueError:
+        return None
+
+
+def order_quantity_too_high(raw):
+    """True if the form's order quantity is above MAX_ORDER_QUANTITY (so it was ignored)."""
+    qty = read_order_quantity(raw)
+    return qty is not None and qty > MAX_ORDER_QUANTITY
+
+
 def parse_order_quantity(content_dict):
-    """Return how many of this device to make. Missing or junk values count as 1.
+    """Return how many of this device to make. Missing or junk values count as 1, and so does
+    anything above MAX_ORDER_QUANTITY - main.py kicks the form so someone checks it.
 
     A pair is still quantity 1 (one pair). Quantity 2 means two copies of the
     whole prescription, not 'it is a pair'.
     """
-    raw = content_dict.get('order quantity', '').strip().lower()
-    if not raw:
+    qty = read_order_quantity(content_dict.get('order quantity', ''))
+    if qty is None:
+        if content_dict.get('order quantity', '').strip():
+            print(f"Could not parse order quantity '{content_dict.get('order quantity', '')}'; treating as 1")
         return 1
-    raw = raw.replace('x', '').strip()
-    try:
-        qty = int(float(raw))
-    except ValueError:
-        print(f"Could not parse order quantity '{content_dict.get('order quantity', '')}'; treating as 1")
+    if qty > MAX_ORDER_QUANTITY:
+        print(f"Order quantity read as {qty} - more than {MAX_ORDER_QUANTITY}, so treated as 1")
         return 1
     if qty < 1:
         return 1

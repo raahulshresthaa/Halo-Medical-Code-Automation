@@ -49,6 +49,7 @@ import time
 # matplotlib costs roughly 1.5s and nothing outside the Results Analysis tab uses it,
 # so it is imported lazily when that tab is first opened (see build_analysis_tab).
 from generate_code_logic import (
+    order_quantity_too_high, MAX_ORDER_QUANTITY,
     generate_bespoke_codes,
     generate_insole_codes,
     generate_afo_codes,
@@ -1783,6 +1784,15 @@ class PdfButtonHandler:
             # Proceed with normal processing if form confirmation matches
             content = self.parse_extracted_data(fields_data)
             print(f"Extracted content:\n{content}")
+            order_qty_read = str(fields_data.get('order quantity', '') or '').strip()
+            if order_quantity_too_high(order_qty_read):
+                self.root.after(
+                    0, self.append_and_show_warning, "Kick to Code Checker",
+                    f"The order quantity was read as '{order_qty_read}', which is more than "
+                    f"{MAX_ORDER_QUANTITY}, so the codes were NOT multiplied by it - they are for a "
+                    f"quantity of 1. If the number ends in 7, the reader has probably taken the box's "
+                    f"drop-down arrow for a 7. Check the quantity on the form and correct the codes in NAV.",
+                    f"Order quantity read as {order_qty_read} - codes left at quantity 1, check the form")
             if model_id == MODEL_IDS['Insoles']:
                 if "insole type other" in fields_data:
                     self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
