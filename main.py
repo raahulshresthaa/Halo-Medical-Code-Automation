@@ -447,18 +447,52 @@ def ensure_missing_contacts_table():
             name TEXT NOT NULL
         )
     ''')
+    # Dec 2026: the AutoDocRefs of the forms that found each missing contact, so they can be
+    # run again once it's added. Added to the existing database here; rows from before have
+    # none. Older copies of the app still work with it - they just don't fill it in.
+    columns = [row[1] for row in cursor.execute("PRAGMA table_info(missing_entries)")]
+    if 'auto_doc_refs' not in columns:
+        try:
+            cursor.execute("ALTER TABLE missing_entries ADD COLUMN auto_doc_refs TEXT DEFAULT ''")
+        except sqlite3.OperationalError as e:
+            # Another copy of the app added it at the same moment, or the file is read-only.
+            print(f"Could not add the AutoDocRef column to Missing Contacts: {e}")
     conn.commit()
     conn.close()
 
-def add_missing_contact(type, name):
-    """Add a missing clinic or clinician to missing_contacts.db if not already present."""
+
+def missing_contacts_has_refs(cursor):
+    return 'auto_doc_refs' in [row[1] for row in cursor.execute("PRAGMA table_info(missing_entries)")]
+
+
+def add_missing_contact(type, name, auto_doc_ref=None):
+    """Add a missing clinic or clinician to missing_contacts.db if not already there, with the
+    AutoDocRef of the form that found it. If it's already there, this form's AutoDocRef is added
+    to its list - every form that stopped for it needs running again once it's fixed."""
     ensure_missing_contacts_table()
+    ref = (auto_doc_ref or '').strip()
+    if ref.upper() == 'N/A':
+        ref = ''
     conn = sqlite3.connect(missing_db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT id FROM missing_entries WHERE type = ? AND name = ?", (type, name))
-    if cursor.fetchone() is None:
-        cursor.execute("INSERT INTO missing_entries (type, name) VALUES (?, ?)", (type, name))
-        conn.commit()
+    has_refs = missing_contacts_has_refs(cursor)
+    if has_refs:
+        cursor.execute("SELECT id, auto_doc_refs FROM missing_entries WHERE type = ? AND name = ?", (type, name))
+    else:
+        cursor.execute("SELECT id, '' FROM missing_entries WHERE type = ? AND name = ?", (type, name))
+    row = cursor.fetchone()
+    if row is None:
+        if has_refs:
+            cursor.execute("INSERT INTO missing_entries (type, name, auto_doc_refs) VALUES (?, ?, ?)",
+                           (type, name, ref))
+        else:
+            cursor.execute("INSERT INTO missing_entries (type, name) VALUES (?, ?)", (type, name))
+    elif has_refs and ref:
+        refs = [r for r in (row[1] or '').split(', ') if r]
+        if ref not in refs:
+            cursor.execute("UPDATE missing_entries SET auto_doc_refs = ? WHERE id = ?",
+                           (', '.join(refs + [ref]), row[0]))
+    conn.commit()
     conn.close()
 
 def ensure_holidays_table():
@@ -1231,7 +1265,7 @@ class PdfButtonHandler:
                               f"Clinic '{clinic}' isn't in the app's clinic list, so the app doesn't know "
                               f"its NAV sell-to number. It has been added to the Missing Contacts tab. "
                               f"Add the sell-to number there, then run the form again."))
-                add_missing_contact('clinic', clinic)
+                add_missing_contact('clinic', clinic, AutoDocRef)
             prescriber = None
             if clinician:
                 conn = sqlite3.connect(clinician_db_path)
@@ -1245,7 +1279,7 @@ class PdfButtonHandler:
                                   f"Clinician '{clinician}' isn't in the app's clinician list, so the app doesn't "
                                   f"know their NAV prescriber number. They have been added to the Missing "
                                   f"Contacts tab. Add the number there, then run the form again."))
-                    add_missing_contact('clinician', clinician)
+                    add_missing_contact('clinician', clinician, AutoDocRef)
             if stops:
                 for title, message in stops:
                     self.stop_order(title, message, log_file_path)
@@ -3017,11 +3051,13 @@ def create_missing_contacts_tab(notebook):
     tree_frame.pack(fill='both', expand=True)
 
     # Treeview to display missing entries with custom style and centered data
-    tree = ttk.Treeview(tree_frame, columns=('Type', 'Name'), show='headings', style="Custom.Treeview", selectmode='extended')
+    tree = ttk.Treeview(tree_frame, columns=('Type', 'Name', 'AutoDocRef'), show='headings', style="Custom.Treeview", selectmode='extended')
     tree.heading('Type', text='Type')
     tree.heading('Name', text='Name')
+    tree.heading('AutoDocRef', text='AutoDocRef (click to copy)')
     tree.column('Type', width=150, minwidth=150, anchor='center')  # Width for 'Type'
     tree.column('Name', width=300, minwidth=300, anchor='center')  # Width for 'Name'
+    tree.column('AutoDocRef', width=250, minwidth=200, anchor='center')
 
     # Scrollbars
     vertical_scrollbar = ttk.Scrollbar(tree_frame, orient='vertical', command=tree.yview)
@@ -3035,17 +3071,43 @@ def create_missing_contacts_tab(notebook):
     tree_frame.grid_rowconfigure(0, weight=1)
     tree_frame.grid_columnconfigure(0, weight=1)
 
+    # The AutoDocRefs as text, by row: the Treeview turns an all-digit one into a number, which
+    # would lose any leading zero if it were read back from the table.
+    ref_text = {}
+
     def populate_tree():
         ensure_missing_contacts_table()  # Ensure the table exists before querying
         tree.delete(*tree.get_children())
         conn = sqlite3.connect(missing_db_path)
         cursor = conn.cursor()
-        cursor.execute("SELECT id, type, name FROM missing_entries")
+        refs = "auto_doc_refs" if missing_contacts_has_refs(cursor) else "''"
+        cursor.execute(f"SELECT id, type, name, COALESCE({refs}, '') FROM missing_entries")
+        ref_text.clear()
         for row in cursor.fetchall():
-            tree.insert('', 'end', values=(row[1], row[2]), tags=(row[0],))
+            item = tree.insert('', 'end', values=(row[1], row[2], row[3]), tags=(row[0],))
+            ref_text[item] = row[3]
         conn.close()
 
     populate_tree()
+
+    # One click on an AutoDocRef copies it, ready to find the form and run it again. More than
+    # one form can stop for the same contact; then the cell holds them all, and all are copied.
+    copied_label = ttk.Label(missing_tab, text="", font=FONT_SMALL, bootstyle='success')
+    copied_label.pack()
+
+    def copy_auto_doc_ref(event):
+        if tree.identify_region(event.x, event.y) != 'cell' or tree.identify_column(event.x) != '#3':
+            return
+        row = tree.identify_row(event.y)
+        refs = ref_text.get(row, '').strip()
+        if not refs:
+            return
+        root.clipboard_clear()
+        root.clipboard_append(refs)
+        copied_label.config(text=f"Copied {refs}")
+        root.after(3000, lambda: copied_label.config(text=""))
+
+    tree.bind('<ButtonRelease-1>', copy_auto_doc_ref, add='+')
 
     def update_contact():
         selection = tree.selection()
@@ -3057,7 +3119,7 @@ def create_missing_contacts_tab(notebook):
             return
         item = tree.item(selection[0])
         id = item['tags'][0]
-        type, name = item['values']
+        type, name = item['values'][0], str(item['values'][1])
         code = simpledialog.askstring("Input Code", f"Enter the code for {type} '{name}':")
         if code:
             code = code.strip()
