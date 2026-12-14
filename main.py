@@ -1129,16 +1129,20 @@ class PdfButtonHandler:
         """Code and upload one order, then show its sales order number - or that none was made -
         in the Sales Order box at the top and in Copy to Clipboard (Dec 2026: an order that
         wasn't sent to NAV was easy to miss, and staff had to hunt for the SO number)."""
+        self.nav_outcome_unknown = False
         result = self._process_api_call(*args, **kwargs)
         sales_order_no, already_exists = result[1], result[4]
         if sales_order_no:
             status = f"{sales_order_no} (already in NAV)" if already_exists else sales_order_no
+        elif self.nav_outcome_unknown:
+            status = SALES_ORDER_UNKNOWN
         else:
             status = SALES_ORDER_NOT_MADE
         self.root.after(0, set_sales_order_display, status)
         return result
 
     def _process_api_call(self, content, logic_content, AutoDocRef, clinic, creation_date, patient_name, gender_full, order_category_code, pre_app_date, header_fields=None):
+        sales_order_no = None
         try:
             already = self.check_already_in_nav(content, AutoDocRef, clinic)
             if already:
@@ -1198,16 +1202,19 @@ class PdfButtonHandler:
                 # Written to the log with the other warnings at the end of the order.
             if AutoDocRef == 'N/A':
                 self.stop_order("AutoDocRef Not Found",
-                                "No AutoDocRef found on the form. Please kick to query.", log_file_path)
+                                ("The app couldn't read an AutoDocRef on the form. Check the form has one. "
+                                 "If it doesn't, kick it to query."), log_file_path)
                 return False, None, [], log_file_path, False  # Early return on failure
             clinician_line = next((line for line in content.split('\n') if line.startswith('clinician:')), None)
             clinician = clinician_line.split(':', 1)[1].strip() if clinician_line else None
             if not clinician:
-                self.stop_order("Clinician Not Found", "No clinician found on the form.", log_file_path)
+                self.stop_order("Clinician Not Found",
+                                "The app couldn't read a clinician's name on the form. Check the form "
+                                "has one. If it doesn't, kick it to query.", log_file_path)
                 return False, None, [], log_file_path, False  # Early return on failure
             db_path = customers_db_path
             if not os.path.exists(db_path):
-                error_msg = f"Error: Customers database file not found at {db_path}"
+                error_msg = f"The app's clinic list is missing (it should be at {db_path})"
                 print(error_msg)
                 raise FileNotFoundError(error_msg)
             conn = sqlite3.connect(db_path)
@@ -1219,7 +1226,9 @@ class PdfButtonHandler:
             customer_no = clinic_result[0] if clinic_result else None
             if not customer_no:
                 self.stop_order("Customer Not Found",
-                                f"No sell-to number for clinic '{clinic}'. Added to missing contacts for review.",
+                                (f"Clinic '{clinic}' isn't in the app's clinic list, so the app doesn't know "
+                                 f"its NAV sell-to number. It has been added to the Missing Contacts tab. "
+                                 f"Add the sell-to number there, then run the form again."),
                                 log_file_path)
                 add_missing_contact('clinic', clinic)
                 self.root.after(0, update_missing_contacts_count)
@@ -1242,7 +1251,7 @@ class PdfButtonHandler:
                                 f"{reminder}. The app sent it as {external_doc_no}.",
                                 reminder)
             if not os.path.exists(clinician_db_path):
-                error_msg = f"Error: Clinician database file not found at {clinician_db_path}"
+                error_msg = f"The app's clinician list is missing (it should be at {clinician_db_path})"
                 print(error_msg)
                 raise FileNotFoundError(error_msg)
             conn = sqlite3.connect(clinician_db_path)
@@ -1253,7 +1262,9 @@ class PdfButtonHandler:
             prescriber = clinician_result[0] if clinician_result else None
             if not prescriber:
                 self.stop_order("Prescriber Not Found",
-                                f"No prescriber number for clinician '{clinician}'. Added to missing contacts for review.",
+                                (f"Clinician '{clinician}' isn't in the app's clinician list, so the app doesn't "
+                                 f"know their NAV prescriber number. They have been added to the Missing "
+                                 f"Contacts tab. Add the number there, then run the form again."),
                                 log_file_path)
                 add_missing_contact('clinician', clinician)
                 self.root.after(0, update_missing_contacts_count)
@@ -1287,6 +1298,12 @@ class PdfButtonHandler:
             )
             for text, tag in messages:
                 self.root.after(0, lambda t=text, tg=tag: self.append_to_result_text(t, tg))
+            # The upload broke part-way, so the order may or may not be in NAV - the Sales Order
+            # box must say so rather than "not made".
+            if not sales_order_no and any(
+                    'Something went wrong while sending' in text or 'NAV stopped replying' in text
+                    for text, tag in messages):
+                self.nav_outcome_unknown = True
             # Insole orders also get a production order on the SharePoint list. Only for a SO
             # created just now, and a failure here never undoes or hides the NAV upload.
             # The list uses the short clinic name from the form ("Kingston"), not NAV's full
@@ -1319,12 +1336,24 @@ class PdfButtonHandler:
                     self.root.after(0, self.append_to_result_text, f"✅ {sp_message}", 'success')
                 else:
                     self.root.after(0, self.append_and_show_warning, "SharePoint",
-                                    sp_message + " Please add it to the list by hand.")
+                                    f"The NAV order was made, but it wasn't added to the SharePoint production "
+                                    f"list. Add it to the list by hand. ({sp_message})")
             return success, sales_order_no, messages, log_file_path, already_exists  # NEW: Return these for caller to use
         except Exception as e:
             self.log_problem("Error", f"Error processing the file: {str(e)}")
-            self.root.after(0, messagebox.showerror, "Error", f"Error processing the file: {str(e)}")
-            return False, None, [], None, False  # Return on error
+            if sales_order_no:
+                what = (f"Something went wrong after the order was made in NAV as {sales_order_no}. "
+                        f"Check the order in NAV has all its lines, and add any missing by hand.")
+            elif nav_upload_locked.is_set():
+                # Part-way through the upload: the order may or may not be in NAV.
+                self.nav_outcome_unknown = True
+                what = (f"Something went wrong while sending the order to NAV, so the app can't "
+                        f"tell if it was made. Search NAV for {AutoDocRef} before running the form again.")
+            else:
+                what = ("Something went wrong before the order was sent, so no order was made in NAV. "
+                        "Run the form again. If it happens again, tell Hamish the AutoDocRef.")
+            self.root.after(0, messagebox.showerror, "Error", f"{what}\n\nDetails: {e}")
+            return False, sales_order_no, [], None, False
         finally:
             nav_upload_locked.clear()
             self.root.after(0, self.close_loading_popup)
@@ -1339,7 +1368,7 @@ class PdfButtonHandler:
         """The order can't go to NAV (missing AutoDocRef, clinic, clinician...). One red line in
         the results box, one line in the log and one entry in the end-of-order pop-up - it used
         to put two lines in the box saying the same thing."""
-        message = f"{message} Order not sent to NAV."
+        message = f"Order not sent to NAV. {message}"
         print(f"ERROR - {title}: {message}")
         # Written to the log with everything else at the end of the order (show_pending_warnings).
         self.root.after(0, self.append_and_show_info, title, message, 'error')
@@ -1503,7 +1532,7 @@ class PdfButtonHandler:
                 threading.Thread(target=self.process_pdf_entry, args=(pdf_file_path,)).start()
 
             except Exception as e:
-                messagebox.showerror("Error", f"Error processing the file: {str(e)}")
+                messagebox.showerror("Error", f"The form couldn't be started, so nothing was sent to NAV. Try again.\n\nDetails: {e}")
                 self.upload_pdf_button.config(state='normal')  # Re-enable the upload button
                 self.close_loading_popup()  # Ensure the loading pop-up is closed if an error occurs
         # Cancelled the file picker - nothing to do, and no need to say so.
@@ -1663,7 +1692,9 @@ class PdfButtonHandler:
             # the title matching a form type.
             print(f"Form confirmation read from the PDF: {form_confirmation!r}")
             if not form_confirmation:
-                error_msg = "No form confirmation found in the extracted data."
+                error_msg = ("The app couldn't read the form's title, so it doesn't know what kind of form "
+                             "this is. No order was made in NAV. Check the PDF is one of our prescription "
+                             "forms and the first page isn't blank, sideways or upside down, then try again.")
                 print(f"ERROR - {error_msg}")
                 print_extracted_fields(fields_data)
                 self.log_problem("Error", f"{error_msg} (read with {model_id})", start_log=not collect_only)
@@ -1686,7 +1717,9 @@ class PdfButtonHandler:
             }
             correct_model_id = match_form_confirmation(form_confirmation, form_to_model)
             if correct_model_id is None:
-                error_msg = f"Unknown form confirmation: {form_confirmation}"
+                error_msg = (f"The form's title was read as '{form_confirmation}', which isn't a form the "
+                             f"app knows. No order was made in NAV. Check it's one of our prescription "
+                             f"forms. If it is, tell Hamish.")
                 print(f"ERROR - {error_msg}")
                 print("  None of the known form titles were found in it:")
                 for known_title in form_to_model:
@@ -1698,7 +1731,9 @@ class PdfButtonHandler:
                 return
             if correct_model_id != model_id:
                 if attempt >= 2:
-                    error_msg = f"Form confirmation '{form_confirmation}' does not match the selected model after switching."
+                    error_msg = (f"The app couldn't work out which kind of form this is (title read as "
+                                 f"'{form_confirmation}'). No order was made in NAV. Tick the right form "
+                                 f"type at the bottom and run it again. If it still fails, tell Hamish.")
                     print(f"ERROR - {error_msg} (read with {model_id}, title belongs to {correct_model_id})")
                     self.log_problem("Error", f"{error_msg} (read with {model_id}, title belongs to {correct_model_id})", start_log=not collect_only)
                     self.root.after(0, messagebox.showerror, "Error", error_msg)
@@ -1983,17 +2018,22 @@ class PdfButtonHandler:
                 if model_name in ("Bespoke", "Modular"):
                     self.process_and_post_medical_details(model_name, fields_data, sales_order_no, log_file_path)
         except TimeoutError as e:
-            error_msg = f"Timeout error: {str(e)}"
+            error_msg = ("The form reader (Azure) didn't reply in time, so no order was made in NAV. "
+                         "Run the form again in a minute. If it keeps happening, the reader may be down "
+                         f"- tell Hamish. ({e})")
             self.log_problem("Timeout Error", error_msg, start_log=not collect_only)
             self.root.after(0, messagebox.showerror, "Timeout Error", error_msg)
             print(error_msg)
         except RuntimeError as e:
-            error_msg = str(e)
+            error_msg = (f"The app couldn't reach the form reader (Azure), so no order was made in NAV. "
+                         f"Check the internet connection and run the form again. ({e})")
             self.log_problem("Network Error", error_msg, start_log=not collect_only)
             self.root.after(0, messagebox.showerror, "Network Error", error_msg)
             print(error_msg)
         except Exception as e:
-            error_msg = f"Error processing the PDF file: {str(e)}"
+            error_msg = (f"Something went wrong reading this form, so no order was made in NAV. "
+                         f"Run the form again. If it happens again, tell Hamish the AutoDocRef.\n\n"
+                         f"Details: {e}")
             self.log_problem("Error", error_msg, start_log=not collect_only)
             self.root.after(0, messagebox.showerror, "Error", error_msg)
             print(f"ERROR - {error_msg}")
@@ -2384,7 +2424,7 @@ class PdfButtonHandler:
             self.append_to_result_text(f"✅ Work ticket details uploaded to NAV ({posted_count} line(s)).", 'success')
         else:
             self.append_to_result_text(
-                f"⚠️ Work ticket upload incomplete: {failed_count} of {total_count} line(s) failed to upload to NAV. Check the order in NAV.",
+                f"⚠️ The order was made, but {failed_count} of {total_count} work ticket line(s) didn't upload to NAV. Add the missing details to the work ticket in NAV by hand.",
                 'error'
             )
 
@@ -2491,61 +2531,19 @@ def attempt_nav_upload(customer_no, prescriber, original_order_date, request_del
             if pre_app_date:
                 order_data_log["Pre_appointed_Date"] = pre_app_date
             log_messages.append("\nUploaded Order Data:\n" + json.dumps(order_data_log, indent=4))
-            if error_messages:
-                for error in error_messages:
-                    if "Internal_InvalidTableRelation" in error:
-                        if "Prescriber" in error:
-                            prescriber_no = prescriber
-                            clinician_name = get_clinician_name(prescriber_no)
-                            if clinician_name != "Unknown":
-                                ui_msg = f"❌ Clinician '{clinician_name}' with prescriber number '{prescriber_no}' exists in the app database but not in NAV."
-                            else:
-                                ui_msg = f"❌ Prescriber number '{prescriber_no}' not found in the app database or NAV."
-                        elif "Sell-to Customer No." in error:
-                            match = re.search(r"\((\w+)\)", error)
-                            customer_no_from_error = match.group(1) if match else customer_no
-                            clinic_name = get_clinic_name(customer_no_from_error)
-                            if clinic_name != "Unknown":
-                                ui_msg = f"❌ Clinic '{clinic_name}' with sell-to number '{customer_no_from_error}' exists in the app database but not in NAV."
-                            else:
-                                ui_msg = f"❌ Sell-to customer number '{customer_no_from_error}' not found in the app database or NAV."
-                        else:
-                            ui_msg = "❌ Error uploading to NAV. Please check order details."
-                    else:
-                        ui_msg = "❌ Error uploading to NAV. Please check order details."
-                    ui_messages.append((ui_msg, 'error'))
-                    log_messages.append(f"[ERROR] {error}")
+            for error in error_messages:
+                ui_messages.append((explain_nav_error(error, True, auto_doc_ref, external_doc_no,
+                                                      prescriber, customer_no), 'error'))
+                log_messages.append(f"[ERROR] {error}")
         else:
             for error in error_messages:
                 if result.get('duplicate_check_failed'):
                     # NAV couldn't say whether the order already exists, so none was created.
-                    ui_msg = ("❌ Could not check NAV for an existing order, so no order was "
-                              "created (to avoid a duplicate). Please try again in a minute.")
-                elif "Internal_InvalidTableRelation" in error:
-                    if "Prescriber" in error:
-                        prescriber_no = prescriber
-                        clinician_name = get_clinician_name(prescriber_no)
-                        if clinician_name != "Unknown":
-                            ui_msg = f"❌ Clinician '{clinician_name}' with prescriber number '{prescriber_no}' not found in NAV."
-                        else:
-                            ui_msg = f"❌ Prescriber number '{prescriber_no}' not found in NAV or app database."
-                    elif "Sell-to Customer No." in error:
-                        match = re.search(r"\((\w+)\)", error)
-                        customer_no_from_error = match.group(1) if match else customer_no
-                        clinic_name = get_clinic_name(customer_no_from_error)
-                        if clinic_name != "Unknown":
-                            ui_msg = f"❌ Clinic '{clinic_name}' with sell-to number '{customer_no_from_error}' not found in NAV."
-                        else:
-                            ui_msg = f"❌ Sell-to customer number '{customer_no_from_error}' not found in NAV or app database."
-                    else:
-                        ui_msg = "❌ Error uploading to NAV. Please check order details."
-                elif "See the [NAV] lines" in error:
-                    # NAV kept saying the order number was taken (see NavApi._create_order_header).
-                    ui_msg = ("❌ NAV wouldn't accept a new sales order number, so no order was "
-                              "created. Nothing is wrong with the form. Try again in a few minutes, "
-                              "and tell Hamish if it keeps happening.")
+                    ui_msg = ("❌ The app couldn't check NAV for an existing order, so no order was "
+                              "made (to avoid making it twice). Run the form again in a minute.")
                 else:
-                    ui_msg = "❌ Error uploading to NAV. Please check order details."
+                    ui_msg = explain_nav_error(error, False, auto_doc_ref, external_doc_no,
+                                               prescriber, customer_no)
                 ui_messages.append((ui_msg, 'error'))
                 log_messages.append(f"[ERROR] {error}")
 
@@ -2557,13 +2555,64 @@ def attempt_nav_upload(customer_no, prescriber, original_order_date, request_del
         return success, sales_order_no, ui_messages, already_exists, result.get('nav_order')
 
     except Exception as e:
-        ui_error_message = "❌ Error uploading to NAV. Please check order details."
+        ui_error_message = (f"❌ Something went wrong while sending the order to NAV. Search NAV for "
+                            f"{auto_doc_ref} before running the form again, in case part of it was made.")
         log_error_message = f"[ERROR] Unexpected error: {str(e)}"
         if log_file_path:
             with open(log_file_path, 'a', encoding='utf-8') as f:
                 f.write(f"{log_error_message}\n")
         return False, None, [(ui_error_message, 'error')], False, None
     
+def explain_nav_error(error, order_made, auto_doc_ref, external_doc_no, prescriber, customer_no):
+    """One of NAV's error replies as a plain line: what happened, and what to do.
+
+    order_made: the sales order itself was created and this error came after (a code line or
+    patient detail that wouldn't go on). The full error is always in the results log.
+    """
+    found = re.search(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"', error)
+    nav_said = found.group(1).replace('\\"', '"') if found else ''
+    nav_said = re.sub(r'\s*CorrelationId:.*$', '', nav_said).strip()[:200]
+    said = f' NAV said: "{nav_said}"' if nav_said else ' NAV\'s reply is in the results log.'
+    if order_made:
+        line = re.match(r"Failed to add line (\S+?):", error)
+        if line:
+            return (f"❌ The order was made, but code {line.group(1)} couldn't be added to it. "
+                    f"Add it to the order in NAV by hand.{said}")
+        if "medical detail" in error:
+            return f"❌ The order was made, but a patient detail couldn't be added. Check the order in NAV.{said}"
+        return f"❌ The order was made, but something on it may be missing. Check the order's lines in NAV.{said}"
+    if "Internal_InvalidTableRelation" in error and "Prescriber" in error:
+        name = get_clinician_name(prescriber)
+        who = f"Clinician '{name}' (prescriber number {prescriber})" if name != "Unknown" else f"Prescriber number {prescriber}"
+        return (f"❌ No order was made: {who} isn't in NAV. Check the number in the Clinicians tab "
+                f"against NAV, fix it, then run the form again.")
+    if "Internal_InvalidTableRelation" in error and "Sell-to Customer No." in error:
+        match = re.search(r"\((\w+)\)", error)
+        number = match.group(1) if match else customer_no
+        name = get_clinic_name(number)
+        which = f"Clinic '{name}' (sell-to number {number})" if name != "Unknown" else f"Sell-to number {number}"
+        return (f"❌ No order was made: {which} isn't in NAV. Check the number in the Clinics tab "
+                f"against NAV, fix it, then run the form again.")
+    if "Application_CallbackNotAllowed" in error and "External Document No" in error:
+        return (f"❌ No order was made: NAV says External Document No. {external_doc_no} has already "
+                f"been used. Usually this form is already on NAV, or the AutoDocRef was misread. "
+                f"Search NAV for {auto_doc_ref} before running it again.")
+    if "locked by another user" in error:
+        return ("❌ No order was made: NAV was busy (someone else was saving at the same moment). "
+                "Run the form again in a minute.")
+    if "See the [NAV] lines" in error:
+        # NAV kept saying the order number was taken (see NavApi._create_order_header).
+        return ("❌ No order was made: NAV wouldn't accept a new sales order number. Nothing is wrong "
+                "with the form. Run it again in a few minutes, and tell Hamish if it keeps happening.")
+    if "Could not get the latest sales order number" in error:
+        return ("❌ No order was made: the app couldn't reach NAV. Check NAV is working, then run "
+                "the form again.")
+    if "NAV stopped replying" in error:
+        return f"❌ {error}"
+    return (f"❌ No order was made: NAV refused it.{said} Fix the problem, then run the form again. "
+            f"Tell Hamish if you're not sure what it means.")
+
+
 # --- Main Application Setup ---
 class EntryDialog(Toplevel):
     def __init__(self, parent, title, initial_values=None):
@@ -2700,7 +2749,7 @@ def create_required_by_data_tab(notebook):
                 cursor.execute("INSERT INTO release_times (Sell_to_Customer_No, default_name, Insoles_required_by, footware_required_by, Adaptions_required_by) VALUES (?, ?, ?, ?, ?)", dialog.result)
                 conn.commit()
             except sqlite3.IntegrityError:
-                messagebox.showerror("Error", "Duplicate Sell to Customer No.")
+                messagebox.showerror("Already in the list", "That sell-to number is already in the list, so it wasn't added again. Edit the existing row instead.")
             conn.close()
             populate_tree()
 
@@ -3800,7 +3849,7 @@ def handle_drop(event):
                 show_loading_popup()
                 threading.Thread(target=pdf_handler.process_pdf_entry, args=(pdf_file,)).start()
             except Exception as e:
-                messagebox.showerror("Error", f"Error processing the file: {str(e)}")
+                messagebox.showerror("Error", f"The form couldn't be started, so nothing was sent to NAV. Try again.\n\nDetails: {e}")
                 pdf_handler.upload_pdf_button.config(state='normal')
                 close_loading_popup()
     else:
@@ -3844,6 +3893,7 @@ last_requested_delivery_date = None
 # SALES_ORDER_NOT_MADE when the order didn't reach NAV, or None while it is still being worked on.
 # Shown in the Sales Order box and put at the top of Copy to Clipboard.
 SALES_ORDER_NOT_MADE = "NOT MADE - not sent to NAV"
+SALES_ORDER_UNKNOWN = "UNKNOWN - search NAV before re-running"
 last_sales_order_status = None
 
 def request_cancel_processing():
