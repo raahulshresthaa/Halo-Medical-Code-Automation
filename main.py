@@ -1200,24 +1200,26 @@ class PdfButtonHandler:
                 self.root.after(0, self.append_and_show_warning, "Kick to Code Checker", no_codes_message,
                                 "No codes from the AI - sent to NAV with no code lines")
                 # Written to the log with the other warnings at the end of the order.
+            # Every check is made before stopping, so a form missing both its clinic and its
+            # clinician says so in one go - it used to stop at the first, and the second only
+            # showed up when the form was run again (Dec 2026, CW740523).
+            stops = []
             if AutoDocRef == 'N/A':
-                self.stop_order("AutoDocRef Not Found",
-                                ("The app couldn't read an AutoDocRef on the form. Check the form has one. "
-                                 "If it doesn't, kick it to query."), log_file_path)
-                return False, None, [], log_file_path, False  # Early return on failure
+                stops.append(("AutoDocRef Not Found",
+                              "The app couldn't read an AutoDocRef on the form. Check the form has one. "
+                              "If it doesn't, kick it to query."))
             clinician_line = next((line for line in content.split('\n') if line.startswith('clinician:')), None)
             clinician = clinician_line.split(':', 1)[1].strip() if clinician_line else None
             if not clinician:
-                self.stop_order("Clinician Not Found",
-                                "The app couldn't read a clinician's name on the form. Check the form "
-                                "has one. If it doesn't, kick it to query.", log_file_path)
-                return False, None, [], log_file_path, False  # Early return on failure
-            db_path = customers_db_path
-            if not os.path.exists(db_path):
-                error_msg = f"The app's clinic list is missing (it should be at {db_path})"
-                print(error_msg)
-                raise FileNotFoundError(error_msg)
-            conn = sqlite3.connect(db_path)
+                stops.append(("Clinician Not Found",
+                              "The app couldn't read a clinician's name on the form. Check the form "
+                              "has one. If it doesn't, kick it to query."))
+            for db_file, what in ((customers_db_path, "clinic"), (clinician_db_path, "clinician")):
+                if not os.path.exists(db_file):
+                    error_msg = f"The app's {what} list is missing (it should be at {db_file})"
+                    print(error_msg)
+                    raise FileNotFoundError(error_msg)
+            conn = sqlite3.connect(customers_db_path)
             cursor = conn.cursor()
             print(f"Querying for clinic: '{clinic}'")
             cursor.execute("SELECT Sell_to_Customer_No FROM customers WHERE TRIM(LOWER(Docuware_Clinic_Name)) = TRIM(LOWER(?))", (clinic,))
@@ -1225,14 +1227,30 @@ class PdfButtonHandler:
             conn.close()
             customer_no = clinic_result[0] if clinic_result else None
             if not customer_no:
-                self.stop_order("Customer Not Found",
-                                (f"Clinic '{clinic}' isn't in the app's clinic list, so the app doesn't know "
-                                 f"its NAV sell-to number. It has been added to the Missing Contacts tab. "
-                                 f"Add the sell-to number there, then run the form again."),
-                                log_file_path)
+                stops.append(("Customer Not Found",
+                              f"Clinic '{clinic}' isn't in the app's clinic list, so the app doesn't know "
+                              f"its NAV sell-to number. It has been added to the Missing Contacts tab. "
+                              f"Add the sell-to number there, then run the form again."))
                 add_missing_contact('clinic', clinic)
+            prescriber = None
+            if clinician:
+                conn = sqlite3.connect(clinician_db_path)
+                cursor = conn.cursor()
+                cursor.execute("SELECT \"NAV Contact No\" FROM clinician_contacts WHERE TRIM(LOWER(\"Docuware Clinician Name\")) = TRIM(LOWER(?))", (clinician,))
+                clinician_result = cursor.fetchone()
+                conn.close()
+                prescriber = clinician_result[0] if clinician_result else None
+                if not prescriber:
+                    stops.append(("Prescriber Not Found",
+                                  f"Clinician '{clinician}' isn't in the app's clinician list, so the app doesn't "
+                                  f"know their NAV prescriber number. They have been added to the Missing "
+                                  f"Contacts tab. Add the number there, then run the form again."))
+                    add_missing_contact('clinician', clinician)
+            if stops:
+                for title, message in stops:
+                    self.stop_order(title, message, log_file_path)
                 self.root.after(0, update_missing_contacts_count)
-                return False, None, [], log_file_path, False  # Early return on failure
+                return False, None, [], log_file_path, False
             # Check if Wales clinic and show popup
             if customer_no in tariff_wales_customer_nos:
                 self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
@@ -1250,25 +1268,6 @@ class PdfButtonHandler:
                 self.root.after(0, self.append_and_show_warning, "Kick to Code Checker",
                                 f"{reminder}. The app sent it as {external_doc_no}.",
                                 reminder)
-            if not os.path.exists(clinician_db_path):
-                error_msg = f"The app's clinician list is missing (it should be at {clinician_db_path})"
-                print(error_msg)
-                raise FileNotFoundError(error_msg)
-            conn = sqlite3.connect(clinician_db_path)
-            cursor = conn.cursor()
-            cursor.execute("SELECT \"NAV Contact No\" FROM clinician_contacts WHERE TRIM(LOWER(\"Docuware Clinician Name\")) = TRIM(LOWER(?))", (clinician,))
-            clinician_result = cursor.fetchone()
-            conn.close()
-            prescriber = clinician_result[0] if clinician_result else None
-            if not prescriber:
-                self.stop_order("Prescriber Not Found",
-                                (f"Clinician '{clinician}' isn't in the app's clinician list, so the app doesn't "
-                                 f"know their NAV prescriber number. They have been added to the Missing "
-                                 f"Contacts tab. Add the number there, then run the form again."),
-                                log_file_path)
-                add_missing_contact('clinician', clinician)
-                self.root.after(0, update_missing_contacts_count)
-                return False, None, [], log_file_path, False  # Early return on failure
             # Delivery date: the lead time in working days from the form's creation date,
             # skipping weekends and the holiday list. The pre-app date does not change it.
             creation_dt = datetime.datetime.strptime(creation_date, '%Y-%m-%d').date()
